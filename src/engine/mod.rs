@@ -1,16 +1,22 @@
 /// Module: src/engine
 /// 
 /// Resumable multi-range HTTP download logic.
-/// All public API is safe Rust; any unsafe isolation is explicitly noted.
 /// 
-/// Exported types and functions:
-/// - `Downloader` — state machine (idle/running/paused/finalizing)
-/// - `start(url: &str, dest: &str) -> Result<(), DownloadError>` — validates ETag/Last-Modified,
-///   initiates range requests, writes to `.part` journal
-/// - `pause()` / `resume()` — control the state machine
-/// - `join()` — wait for completion, atomically finalize on success
+/// Public crates exported from this module:
+/// - `downloader` — TransferState machine, ETag/Last-Modified validation,
+///   single-stream fallback, sparse .part file allocation, atomic resume journal persistence
+/// - `range` — ByteRange struct, HEAD + range probing, multi-range HTTP request construction
+/// - `journal` — Sparse .part file allocation + atomic resume journal persistence
+/// - `validators` — ETag/Last-Modified precondition check helpers
+/// - `speed_sampler` — EMA speed + ETA estimation
+/// 
+/// Safety:
+/// - All public API is safe Rust.
+/// - Any `unsafe` blocks are isolated inside `src/widget/` with a `// SAFETY:` comment.
 
 pub mod downloader;
 pub mod range;
 pub mod journal;
 pub mod validators;
+pub mod speed_sampler;
+
