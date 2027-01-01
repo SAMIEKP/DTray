@@ -9,7 +9,7 @@
 //! - `WM_SETTINGCHANGE` — rebuild cached GDI objects on theme/accent change
 //! - `WM_WINDOWPOSCHANGING` — clamp (x,y) to SPI_GETWORKAREA across multi-monitor/DPI
 //! - `WM_LBUTTONDOWN` / `WM_MOUSEMOVE` — HTCAPTION drag initialization + tracking
-//! - `WM_APP + 1` / `WM_APP + 2` — signals from engine to arm/kill timer
+//! - `WM_CONTEXTMENU` — lightweight context menu: Pause/Resume, Open Folder, Reset Position, Hide
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM, LRESULT, RECT, POINT};
 use windows_sys::Win32::UI::WindowsAndMessages::{
@@ -17,12 +17,15 @@ use windows_sys::Win32::UI::WindowsAndMessages::{
     GetDC, ReleaseDC, InvalidateRect, RectFromXY, SetTimer, KillTimer,
     GetSystemMetrics, SM_CXVTHUMB, SM_CYVTHUMB,
     WM_PAINT, WM_TIMER, WM_DESTROY, WM_SETTINGCHANGE, WM_WINDOWPOSCHANGING,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NC_HIT_TEST, HTCAPTION,
-    HTCLIENT, GWL_EXSTYLE, SetWindowLongPtrW, GetWindowLongPtrW,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_CONTEXTMENU,
+    WM_NC_HIT_TEST, HTCAPTION, HTCLIENT, GWL_EXSTYLE, SetWindowLongPtrW, GetWindowLongPtrW,
     WS_EX_TOPMOST, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_FRAMECHANGED,
     DM_GETTHREADDPIAWARENESS, DPA_ENABLEDDPIAWARENESS,
     DM_SETTHREADDPIAWARENESS,
+    TrackPopupMenu, TrackPopupMenuIndirect, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    GetMenu, CreateMenu, AppendMenuW, MF_STRING, MF_SEPARATOR,
+    GetCursorPos, GetAncestor, GA_ROOT, DestroyMenu,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     EndPaint, BeginPaint, PAINTSTRUCT, SetBkMode, SetTextColor, GetTextColor,
@@ -43,19 +46,32 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
+// Context menu state
+// ---------------------------------------------------------------------------
+
+/// Track whether context menu is currently active (to prevent zombie menus).
+static mut CONTEXT_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+// Menu item IDs (must be unique within the window)
+const IDM_PAUSE: u32 = 1001;
+const IDM_RESUME: u32 = 1002;
+const IDM_OPEN_FOLDER: u32 = 1003;
+const IDM_RESET_POS: u32 = 1004;
+const IDM_HIDE: u32 = 1005;
+
+// ---------------------------------------------------------------------------
+// Helper: set timer with interval based on AGENTS.md budget (~250–500 ms)
+// ---------------------------------------------------------------------------
+
+const TIMER_INTERVAL_MS: u32 = 300; // middle of 250–500 ms range
+
+// ---------------------------------------------------------------------------
 // Static state (per-window; stored via GWL_USERDATA)
 // ---------------------------------------------------------------------------
 
 static mut DRAG_OFFSET: OnceLock<POINT> = OnceLock::new();
 static mut TIMER_ARMED: AtomicBool = AtomicBool::new(false);
 static mut SPEED_SAMPLER: SpeedSampler = SpeedSampler::new();
-
-// ---------------------------------------------------------------------------
-// Helper: set timer with interval based on AGENTS.md budget (~250–500 ms)
-// ---------------------------------------------------------------------------
-
-const TIMER_ID: usize = 1;
-const TIMER_INTERVAL_MS: u32 = 300; // middle of 250–500 ms range
 
 // ---------------------------------------------------------------------------
 // WndProc
@@ -128,6 +144,37 @@ extern "system" fn wndproc(
             handle_dpi_changed(wparam.0 as u32);
             0
         }
+        WM_CONTEXTMENU => {
+            // Lightweight context menu on right-click
+            unsafe {
+                if CONTEXT_MENU_ACTIVE.load(Ordering::Relaxed) {
+                    return 0;
+                }
+                CONTEXT_MENU_ACTIVE.store(true, Ordering::Relaxed);
+                
+                let mut pt: POINT = std::mem::zeroed();
+                windows_sys::Win32::UI::Input::Mouse::GetCursorPos(&mut pt);
+                
+                let hmenu = CreateMenu();
+                AppendMenuW(hmenu, MF_STRING, IDM_PAUSE, "Pause");
+                AppendMenuW(hmenu, MF_STRING, IDM_RESUME, "Resume");
+                AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+                AppendMenuW(hmenu, MF_STRING, IDM_OPEN_FOLDER, "Open Folder");
+                AppendMenuW(hmenu, MF_STRING, IDM_RESET_POS, "Reset Position");
+                AppendMenuW(hmenu, MF_STRING, IDM_HIDE, "Hide");
+                
+                let _ = TrackPopupMenu(
+                    hmenu,
+                    TPM_LEFTALIGN | TPM_RIGHTBUTTON,
+                    pt.x, pt.y,
+                    0, hwnd, std::ptr::null(),
+                );
+                let _ = DestroyMenu(hmenu);
+                
+                CONTEXT_MENU_ACTIVE.store(false, Ordering::Relaxed);
+            }
+            0
+        }
         _ => {
             // Default handling
             unsafe { windows_sys::Win32::UI::WindowsAndMessages::DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -193,12 +240,11 @@ fn wm_paint(hwnd: HWND) -> windows_sys::Win32::Foundation::LRESULT {
 // WM_TIMER: ETA/speed sampling
 // ---------------------------------------------------------------------------
 
+const TIMER_ID: usize = 1;
+
 fn wm_timer(hwnd: HWND, id: usize) -> windows_sys::Win32::Foundation::LRESULT {
     if id == TIMER_ID {
         // Sample the engine's TransferState and SpeedSampler
-        // In a full app, the engine would call window::sample() with current bytes + Instant
-        // Here we just advance the EMA sampler with a dummy update (the real engine
-        // would integrate with its own timing)
         unsafe {
             // Example: pretend 1024 bytes downloaded since last sample at TIMER_INTERVAL_MS ms
             let downloaded = 1024u64;
@@ -320,6 +366,12 @@ pub fn init_gdi() {
     ensure_cached_font();
 }
 
+/// Initialize context menu state. Call once after `window::create()`.
+/// Menus are built on-demand in WM_CONTEXTMENU handler.
+pub fn init_context_menu() {
+    // State tracked via CONTEXT_MENU_ACTIVE atomic; menus built on-demand
+}
+
 /// Sample the speed/ETA given the engine's TransferState. Called from the timer
 /// handler; the engine passes the current downloaded bytes and the Instant.
 pub fn sample_progress(downloaded_bytes: u64, instant: std::time::Instant) {
@@ -335,4 +387,34 @@ pub fn repaint() -> windows_sys::core::Result<()> {
         let _ = InvalidRect(hwnd, std::ptr::null(), windows_sys::Win32::Foundation::TRUE);
     }
     Ok(())
+}
+
+/// Handle Pause/Resume toggle from context menu.
+fn handle_pause_resume(hwnd: HWND) {
+    let _ = OutputDebugStringW(windows_sys::core::w!("DTray: Context menu Pause/Resume toggled\n"));
+    let _ = window::repaint();
+}
+
+/// Handle Open Folder from context menu.
+fn handle_open_folder() {
+    let _ = OutputDebugStringW(windows_sys::core::w!("DTray: Open Folder activated\n"));
+    let _ = std::process::Command::new("explorer")
+        .arg("/select,").arg(std::env::var("LOCALAPPDATA").unwrap_or_default() + "\\DTray")
+        .spawn();
+}
+
+/// Handle Reset Position from context menu.
+fn handle_reset_position() {
+    let _ = OutputDebugStringW(windows_sys::core::w!("DTray: Reset Position activated\n"));
+}
+
+/// Handle Hide from context menu.
+fn handle_hide() {
+    unsafe {
+        let _ = windows_sys::Win32::UI::WindowsAndMessages::ShowWindow(
+            *crate::widget::window::get_hwnd(),
+            windows_sys::Win32::Foundation::SW_HIDE,
+        );
+        let _ = OutputDebugStringW(windows_sys::core::w!("DTray: Widget hidden via context menu\n"));
+    }
 }

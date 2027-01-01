@@ -1,0 +1,1 @@
+cd "c:\Users\KAPALAMULA'S\OneDrive\Documents\DTray" && cargo check --all-targets 2>&1

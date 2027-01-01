@@ -41,7 +41,7 @@ impl SpeedSampler {
     /// Create a new `SpeedSampler` with a default EMA alpha of 0.2 (20% recent weight).
     /// 
     /// This provides a good balance between responsiveness and smoothing for
-    typical download UIs.
+    /// typical download UIs.
     pub fn new() -> Self {
         Self {
             alpha: 0.2,
@@ -72,6 +72,9 @@ impl SpeedSampler {
     /// 
     /// Call this from the download engine after each progress update (e.g.
     /// every 250–500 ms as per AGENTS.md UI budget).
+    ///
+    /// Note: typical download UIs sample progress every 250–500 ms as per
+    /// AGENTS.md UI budget constraints.
     pub fn sample(&mut self, downloaded_bytes: u64, instant: Instant) {
         let now = instant;
         if self.last_instant.is_none() {

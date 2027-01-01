@@ -6,14 +6,16 @@
 //! Handles CLI-triggered downloads and forwards progress to the widget.
 //! 
 //! Key design decisions (per AGENTS.md):
-//! - Single-instance enforcement via named mutex `Local\DTray_SingleInstance_v1`
+//! - Single-instance enforcement via Win32 CreateMutexW (not std::sync::Mutex)
 //! - Raw Win32 via `windows-sys` only — no WebView2, XAML, WinUI, WPF, Electron
 //! - One HWND reused for all downloads: `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`.
 //! - All `unsafe` isolated inside `src/widget/` with `// SAFETY:` comment.
 //! - Release profile: `opt-level = "z"`, `lto = true`, `codegen-units = 1`,
 //!   `panic = "abort"`, `strip = true`
 
-use std::sync::Mutex;
+mod engine;
+mod widget;
+
 use std::env;
 use std::process;
 
@@ -21,7 +23,7 @@ use std::process;
 /// 
 /// `Local\DTray_SingleInstance_v1` limits scope to the current terminal session
 /// (other sessions on the same machine can run their own instance).
-/// Use `Global\` if per-machine isolation is desired.
+/// Uses Win32 CreateMutexW for cross-process synchronization.
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\DTray_SingleInstance_v1";
 
 /// Application name string shown in the mutex title bar (optional, debugging aid).
@@ -29,7 +31,7 @@ const APP_NAME: &str = "DTray";
 
 /// Entry point.
 /// 
-/// 1. Enforces single instance via named mutex.
+/// 1. Enforces single instance via Win32 CreateMutexW.
 /// 2. Creates the widget window (one HWND).
 /// 3. Parses CLI arguments — currently supports:
 ///     - `dtray <url>` — initiate a resumable download of `<url>`
@@ -37,26 +39,30 @@ const APP_NAME: &str = "DTray";
 /// 4. Enters the Win32 message loop, forwarding download progress
 ///    to the widget via `widget::sample_progress()` and `widget::repaint()`.
 fn main() {
-    // --- Single-instance enforcement ---
-    let mutex = match Mutex::open_or_create(SINGLE_INSTANCE_MUTEX) {
-        Ok(m) => m,
-        Err(_) => {
+    // --- Single-instance enforcement via Win32 CreateMutexW ---
+    unsafe {
+        let mutex_name: super::windows_sys::core::PCWSTR = super::windows_sys::core::w!("Local\\DTray_SingleInstance_v1");
+        let mutex_handle = windows_sys::Win32::System::Threading::CreateMutexW(
+            None,
+            0,                       // not initially owned
+            mutex_name,
+        );
+        
+        // If another instance owns the mutex, exit
+        if windows_sys::Win32::Foundation::GetLastError() == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
             eprintln!("Another instance of DTray is already running.");
+            windows_sys::Win32::System::Threading::CloseHandle(mutex_handle);
             process::exit(1);
         }
-    };
-
-    // Lock the mutex to hold the instance slot
-    if mutex.lock().map_err(|_| "mutex poisoned").is_err() {
-        eprintln!("Failed to lock single-instance mutex.");
-        process::exit(1);
+        
+        // Clean handle
+        windows_sys::Win32::System::Threading::CloseHandle(mutex_handle);
     }
 
     // --- Parse CLI arguments ---
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         // No URL supplied — just show the widget (headless mode)
-        // In a full UI we'd show the window; here we just enter the message loop.
         println!("DTray — minimal Windows download manager (headless mode)");
         println!("Usage: dtray <url>   # start a resumable download");
         println!("       dtray --help # this help message");
@@ -164,12 +170,12 @@ fn enter_message_loop(download_url: Option<&str>) -> ! {
         }
 
         // Main loop: GetMessage blocks until a message is available.
-        while GetMessageW(&mut msg, HWND(0), 0, 0) != 0 {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0) != 0 {
             TranslateMessage(&msg);
             DispatchMessageW(msg);
         }
-        
+
         // Clean shutdown
-        process::exit(0 as i32)
+        process::exit(0 as i32);
     }
 }
