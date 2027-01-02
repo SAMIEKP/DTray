@@ -4,33 +4,37 @@
 //! 
 //! Handles the following messages (per AGENTS.md):
 //! - `WM_PAINT` — double-buffered GDI painting of progress bar + ETA speed
-//! - `WM_TIMER` — ETA/speed sampling (~250–500 ms); arm/kill via WM_APP show/hide signals
+//! - `WM_TIMER` — ETA/speed sampling (~250–500 ms); armed by `window::show()`,
+//!   disarmed while hidden or paused
 //! - `WM_DESTROY` — destroy cached HFONT/HBRUSH, postQuitMessage(0)
 //! - `WM_SETTINGCHANGE` — rebuild cached GDI objects on theme/accent change
 //! - `WM_WINDOWPOSCHANGING` — clamp (x,y) to SPI_GETWORKAREA across multi-monitor/DPI
 //! - `WM_LBUTTONDOWN` / `WM_MOUSEMOVE` — HTCAPTION drag initialization + tracking
-//! - `WM_CONTEXTMENU` — lightweight context menu: Pause/Resume, Open Folder, Reset Position, Hide
+//! - `WM_CONTEXTMENU` — popup menu (`CreatePopupMenu`/`TrackPopupMenuEx`): a
+//!   state-aware Pause/Resume item, Open Folder, Reset Position, Hide
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateMenu, DefWindowProcW, DestroyMenu, GetClientRect, GetCursorPos,
-    GetSystemMetrics, KillTimer, PostQuitMessage, SetWindowPos, ShowWindow,
-    TrackPopupMenu, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINDOWPOS, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
+    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetClientRect, GetCursorPos,
+    GetWindowRect, KillTimer, PostMessageW, PostQuitMessage, SetForegroundWindow, SetTimer,
+    SetWindowPos, TrackPopupMenuEx, MF_SEPARATOR, MF_STRING, SWP_FRAMECHANGED, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WINDOWPOSCHANGING,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, EndPaint, GetDC, InvalidateRect, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, FF_DONTCARE, FW_NORMAL, HFONT, OUT_OUTLINE_PRECIS, PAINTSTRUCT,
-    TRANSPARENT,
+    BeginPaint, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
+    TextOutW, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
-use crate::widget::window::{get_hwnd, handle_dpi_changed, handle_setting_change};
+use crate::widget::gdi;
+use crate::widget::window::{
+    get_hwnd, handle_dpi_changed, handle_setting_change, TIMER_ID, TIMER_INTERVAL_MS,
+};
 use crate::engine::speed_sampler::SpeedSampler;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 // ---------------------------------------------------------------------------
 // Context menu state
@@ -40,30 +44,39 @@ use std::sync::{Mutex, OnceLock};
 static CONTEXT_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 // Menu item IDs (must be unique within the window)
-const IDM_PAUSE: u32 = 1001;
-const IDM_RESUME: u32 = 1002;
+const IDM_PAUSE_RESUME: u32 = 1001;
 const IDM_OPEN_FOLDER: u32 = 1003;
 const IDM_RESET_POS: u32 = 1004;
 const IDM_HIDE: u32 = 1005;
 
 // ---------------------------------------------------------------------------
-// Helper: set timer with interval based on AGENTS.md budget (~250–500 ms)
-// ---------------------------------------------------------------------------
-
-const TIMER_INTERVAL_MS: u32 = 300; // middle of 250–500 ms range
-
-// ---------------------------------------------------------------------------
 // Static state (per-window)
 // ---------------------------------------------------------------------------
 
-static DRAG_OFFSET: OnceLock<POINT> = OnceLock::new();
 static SPEED_SAMPLER: Mutex<SpeedSampler> = Mutex::new(SpeedSampler::new());
+
+/// Dummy bytes downloaded so far (demo driver for the progress bar).
+/// Real builds feed this from the download engine via `sample_progress`.
+static FAKE_DOWNLOADED: AtomicU64 = AtomicU64::new(0);
+
+/// Total dummy download size, used to derive a progress fraction.
+const FAKE_TOTAL: u64 = 32 * 1024;
+
+/// Progress fraction in parts-per-thousand (0–1000), driving the accent fill.
+static PROGRESS_PM: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the (dummy) transfer is paused via the context menu.
+/// 
+/// While paused the UI timer is disarmed and `WM_TIMER` leaves the progress
+/// counter untouched, so speed/ETA and the accent bar stay frozen.
+static PAUSED: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // WndProc
 // ---------------------------------------------------------------------------
 
-extern "system" fn wndproc_router(
+/// The window procedure registered by `widget::window::register_class`.
+pub(crate) extern "system" fn wndproc_router(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -86,35 +99,35 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_SETTINGCHANGE => {
             handle_setting_change(lparam as *const u16);
-            // Invalidate so WM_PAINT re-runs with new brushes
-            // SAFETY: invalidating the whole client area with a null rect.
-            unsafe { let _ = InvalidateRect(hwnd, std::ptr::null(), TRUE); }
+            // Rebuild cached GDI objects for the new theme/accent, then repaint.
+            let _ = gdi::rebuild_gdi();
+            // SAFETY: invalidating the client area with a null rect is safe.
+            unsafe { let _ = InvalidateRect(hwnd, std::ptr::null(), 1); }
             0
         }
         WM_WINDOWPOSCHANGING => {
-            wm_windowposchanging(hwnd, lparam);
+            wm_windowposchanging(lparam);
             0
         }
         WM_LBUTTONDOWN => {
-            // Initialize drag capture
-            // SAFETY: reading the cursor position into a local and setting capture
-            // on the widget HWND.
-            unsafe {
-                let mut pt = POINT::default();
-                GetCursorPos(&mut pt);
-                DRAG_OFFSET.get_or_init(|| pt);
-                let _ = crate::widget::drag::start_drag();
-            }
+            let _ = crate::widget::drag::start_drag();
             0
         }
         WM_LBUTTONUP => {
-            // Release capture
             crate::widget::drag::end_drag();
+            // Persist the final dragged position (clamped to the work area).
+            // SAFETY: reading the widget's window rect into a local RECT.
+            unsafe {
+                let mut rect = RECT::default();
+                GetWindowRect(hwnd, &mut rect);
+                gdi::save_and_clamp_pos(rect.left, rect.top);
+            }
             0
         }
         WM_MOUSEMOVE => {
-            // Drag tracking (HTCAPTION)
-            // In a full impl we'd update hwnd position here
+            if crate::widget::drag::is_dragging() {
+                let _ = crate::widget::drag::drag_to_cursor();
+            }
             0
         }
         WM_DPICHANGED => {
@@ -137,9 +150,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 // WM_CONTEXTMENU
 // ---------------------------------------------------------------------------
 
+/// Label for the combined Pause/Resume item, reflecting the current state.
+fn pause_resume_label(paused: bool) -> &'static str {
+    if paused {
+        "Resume"
+    } else {
+        "Pause"
+    }
+}
+
 fn show_context_menu(hwnd: HWND) {
-    // SAFETY: menu handles created here are destroyed before returning; the
-    // cursor position is read into a caller-owned local.
+    // SAFETY: `hwnd` is the widget window; the popup menu is created and
+    // destroyed within this call; `TrackPopupMenuEx` is passed a null
+    // `TPMPARAMS`; the wide `label` outlives the `AppendMenuW` call; and the
+    // foreground/post-null dance works around the `WS_EX_NOACTIVATE` quirk (a
+    // non-activating window must be foreground or the menu may fail to dismiss
+    // when the user clicks elsewhere).
     unsafe {
         if CONTEXT_MENU_ACTIVE.swap(true, Ordering::Relaxed) {
             return;
@@ -148,27 +174,34 @@ fn show_context_menu(hwnd: HWND) {
         let mut pt = POINT::default();
         GetCursorPos(&mut pt);
 
-        let hmenu = CreateMenu();
-        AppendMenuW(hmenu, MF_STRING, IDM_PAUSE as usize, windows_sys::core::w!("Pause"));
-        AppendMenuW(hmenu, MF_STRING, IDM_RESUME as usize, windows_sys::core::w!("Resume"));
+        let paused = PAUSED.load(Ordering::Relaxed);
+        let label: Vec<u16> = pause_resume_label(paused)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let hmenu = CreatePopupMenu();
+        AppendMenuW(hmenu, MF_STRING, IDM_PAUSE_RESUME as usize, label.as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(hmenu, MF_STRING, IDM_OPEN_FOLDER as usize, windows_sys::core::w!("Open Folder"));
         AppendMenuW(hmenu, MF_STRING, IDM_RESET_POS as usize, windows_sys::core::w!("Reset Position"));
         AppendMenuW(hmenu, MF_STRING, IDM_HIDE as usize, windows_sys::core::w!("Hide"));
 
-        let cmd = TrackPopupMenu(
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
             hmenu,
             TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
             pt.x,
             pt.y,
-            0,
             hwnd,
             std::ptr::null(),
         );
+        // Benign re-post so the menu fully dismisses under WS_EX_NOACTIVATE.
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         let _ = DestroyMenu(hmenu);
 
         match cmd as u32 {
-            IDM_PAUSE | IDM_RESUME => handle_pause_resume(hwnd),
+            IDM_PAUSE_RESUME => set_paused(hwnd, !paused),
             IDM_OPEN_FOLDER => handle_open_folder(),
             IDM_RESET_POS => handle_reset_position(),
             IDM_HIDE => handle_hide(),
@@ -184,21 +217,37 @@ fn show_context_menu(hwnd: HWND) {
 // ---------------------------------------------------------------------------
 
 fn wm_paint(hwnd: HWND) -> LRESULT {
-    // SAFETY: `BeginPaint`/`EndPaint` are balanced; GDI handles used here are
-    // valid for the window's lifetime.
+    // SAFETY: `BeginPaint`/`EndPaint` are balanced; the GDI objects used here are
+    // the module's cached handles and stay valid for the window lifetime.
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
 
-        // Set background mode to transparent for nice anti-aliased text
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+
+        // 1. Themed background fill.
+        FillRect(hdc, &client, gdi::get_cached_brush());
+
+        // 2. Accent-colored progress bar along the bottom edge.
+        let width = client.right - client.left;
+        let filled = (width as i64 * PROGRESS_PM.load(Ordering::Relaxed) as i64 / 1000) as i32;
+        if filled > 0 {
+            let bar = RECT {
+                left: client.left,
+                top: client.bottom - 4,
+                right: client.left + filled,
+                bottom: client.bottom,
+            };
+            FillRect(hdc, &bar, gdi::get_cached_accent_brush());
+        }
+
+        // 3. Speed/ETA text in a theme-appropriate color.
+        let text_color = if gdi::is_light_theme() { 0x0000_0000 } else { 0x00FF_FFFF };
         let old_bkmode = SetBkMode(hdc, TRANSPARENT as i32);
-        let old_text_color = SetTextColor(hdc, 0x00FF_FFFF); // white text
+        let old_text_color = SetTextColor(hdc, text_color);
+        let old_font = SelectObject(hdc, gdi::get_cached_font());
 
-        // Use cached font or default
-        let hfont = GET_CACHED_FONT.with(|c| c.get()).unwrap_or(std::ptr::null_mut());
-        let old_font = SelectObject(hdc, hfont);
-
-        // Draw progress text: e.g. "42.3 KB/s  ETA 12:34"
         let (speed, eta) = SPEED_SAMPLER.lock().unwrap().current();
         let speed_text = speed
             .map(|s| format!("{:.1} KB/s", s / 1024.0))
@@ -206,28 +255,16 @@ fn wm_paint(hwnd: HWND) -> LRESULT {
         let eta_text = eta
             .map(|e| format!("ETA {:.0}s", e))
             .unwrap_or_else(|| "ETA --:--".to_string());
+        let text = if PAUSED.load(Ordering::Relaxed) {
+            format!("Paused  {}  {}", speed_text, eta_text)
+        } else {
+            format!("{}  {}", speed_text, eta_text)
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
 
-        let text = format!("{}  {}", speed_text, eta_text);
+        TextOutW(hdc, client.left + 8, client.top + 6, wide.as_ptr(), wide.len() as i32);
 
-        // Get client rect for positioning
-        let mut client_rect = RECT::default();
-        GetClientRect(hwnd, &mut client_rect);
-
-        // Center the text vertically/horizontally
-        let text_width = text.len() as i32 * 8; // rough estimate
-        let text_height = 16;
-        let x = (client_rect.right - client_rect.left - text_width) / 2;
-        let y = (client_rect.bottom - client_rect.top - text_height) / 2;
-
-        // Encode as UTF-16 for the W API
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-
-        // Draw text (TextOut uses baseline; we nudge down slightly)
-        TextOutW(hdc, x, y + 4, wide.as_ptr(), text.len() as i32);
-
-        // Clean up
         SelectObject(hdc, old_font);
-        // Do NOT delete the font here — it's cached for the window lifetime
         SetBkMode(hdc, old_bkmode);
         SetTextColor(hdc, old_text_color);
 
@@ -240,22 +277,21 @@ fn wm_paint(hwnd: HWND) -> LRESULT {
 // WM_TIMER: ETA/speed sampling
 // ---------------------------------------------------------------------------
 
-const TIMER_ID: usize = 1;
-
 fn wm_timer(hwnd: HWND, id: usize) -> LRESULT {
-    if id == TIMER_ID {
-        // Sample the engine's SpeedSampler and repaint
-        // SAFETY: sampling mutates interior state; invalidating the client area
-        // with a null rect is safe.
-        unsafe {
-            // Example: pretend 1024 bytes downloaded since last sample at TIMER_INTERVAL_MS ms
-            let downloaded = 1024u64;
-            let now = std::time::Instant::now();
-            SPEED_SAMPLER.lock().unwrap().sample(downloaded, now);
+    if id == TIMER_ID && !PAUSED.load(Ordering::Relaxed) {
+        // Dummy progress: advance a fake download so the EMA speed/ETA and the
+        // accent progress bar animate. Real builds drive this from the engine.
+        let downloaded = FAKE_DOWNLOADED.fetch_add(1024, Ordering::Relaxed) + 1024;
+        SPEED_SAMPLER
+            .lock()
+            .unwrap()
+            .sample(downloaded, std::time::Instant::now());
 
-            // Invalidate widget to trigger WM_PAINT repaint
-            let _ = InvalidateRect(hwnd, std::ptr::null(), TRUE);
-        }
+        let pm = (downloaded.saturating_mul(1000) / FAKE_TOTAL).min(1000);
+        PROGRESS_PM.store(pm as u32, Ordering::Relaxed);
+
+        // SAFETY: invalidating the client area with a null rect is safe.
+        unsafe { let _ = InvalidateRect(hwnd, std::ptr::null(), 1); }
     }
     0
 }
@@ -265,17 +301,10 @@ fn wm_timer(hwnd: HWND, id: usize) -> LRESULT {
 // ---------------------------------------------------------------------------
 
 fn wm_destroy(hwnd: HWND) -> LRESULT {
-    // Delete cached font
-    if let Some(hfont) = GET_CACHED_FONT.with(|c| c.get()) {
-        // SAFETY: the handle was created by `CreateFontW` in this module and is
-        // deleted at most once.
-        unsafe {
-            let _ = DeleteObject(hfont);
-        }
-        GET_CACHED_FONT.with(|c| c.set(None));
-    }
+    // Delete every cached GDI object (background/accent brushes + font).
+    gdi::cleanup_gdi();
 
-    // Kill timer if still armed
+    // Kill the UI timer if still armed.
     // SAFETY: `hwnd` is the widget window and `TIMER_ID` is the id we arm.
     unsafe {
         let _ = KillTimer(hwnd, TIMER_ID);
@@ -285,90 +314,25 @@ fn wm_destroy(hwnd: HWND) -> LRESULT {
 }
 
 // ---------------------------------------------------------------------------
-// WM_WINDOWPOSCHANGING: clamp to work area
+// WM_WINDOWPOSCHANGING: clamp to the work area
 // ---------------------------------------------------------------------------
 
-fn wm_windowposchanging(hwnd: HWND, lparam: LPARAM) -> LRESULT {
-    // SAFETY: `lparam` is a `*const WINDOWPOS` supplied by the OS for
-    // WM_WINDOWPOSCHANGING; we only read from it.
+fn wm_windowposchanging(lparam: LPARAM) -> LRESULT {
+    // SAFETY: `lparam` is a `*mut WINDOWPOS` supplied by the OS for
+    // WM_WINDOWPOSCHANGING; we only clamp the rectangle in place.
     unsafe {
-        let wpos = &*(lparam as *const WINDOWPOS);
+        let wpos = &mut *(lparam as *mut WINDOWPOS);
 
-        // Get work area (primary monitor); in full impl we'd detect monitor from pos
-        let work_rect = RECT {
-            right: GetSystemMetrics(SM_CXSCREEN),
-            bottom: GetSystemMetrics(SM_CYSCREEN),
-            ..Default::default()
-        };
+        // Respect explicit no-move requests.
+        if wpos.flags & SWP_NOMOVE != 0 {
+            return 0;
+        }
 
-        let mut x = wpos.x;
-        let mut y = wpos.y;
-
-        // Clamp x
-        if x < work_rect.left { x = work_rect.left; }
-        if x + wpos.cx > work_rect.right { x = work_rect.right - wpos.cx; }
-
-        // Clamp y
-        if y < work_rect.top { y = work_rect.top; }
-        if y + wpos.cy > work_rect.bottom { y = work_rect.bottom - wpos.cy; }
-
-        // Apply the clamped position (don't change size)
-        let _ = SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            x,
-            y,
-            0, 0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-        );
+        let (cx, cy) = gdi::clamp_to_workarea(wpos.x, wpos.y, wpos.cx, wpos.cy);
+        wpos.x = cx;
+        wpos.y = cy;
     }
     0
-}
-
-// ---------------------------------------------------------------------------
-// Cached GDI objects (font)
-// ---------------------------------------------------------------------------
-
-thread_local! {
-    /// Cached font for the widget — created once and destroyed on WM_DESTROY.
-    static GET_CACHED_FONT: std::cell::Cell<Option<HFONT>> = const { std::cell::Cell::new(None) };
-}
-
-/// Create the cached HFONT if not already created. The font size is scaled
-/// based on the widget's DPI; in a full implementation this would query
-/// `GetDpiForWindow` and adjust the LOGFONT accordingly.
-fn ensure_cached_font() {
-    if GET_CACHED_FONT.with(|c| c.get()).is_some() {
-        return; // already created
-    }
-
-    // SAFETY: `GetDC`/`ReleaseDC` are balanced and `CreateFontW` returns a fresh
-    // GDI handle stored in a thread-local `Cell`.
-    let hfont = unsafe {
-        let hwnd = get_hwnd();
-        let hdc = GetDC(hwnd);
-        let point_size = -12; // negative = pixels; adjust for DPI later
-        let font = CreateFontW(
-            point_size,
-            0, // width = 0 (default)
-            0, // escapement
-            0, // orientation
-            FW_NORMAL as i32,
-            0, // italic
-            0, // underline
-            0, // strikeout
-            DEFAULT_CHARSET as u32,
-            OUT_OUTLINE_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            FF_DONTCARE as u32,
-            std::ptr::null(), // lpszFaceName = default GUI font
-        );
-        ReleaseDC(hwnd, hdc);
-        font
-    };
-
-    GET_CACHED_FONT.with(|c| c.set(Some(hfont)));
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +341,7 @@ fn ensure_cached_font() {
 
 /// Initialize the widget's cached GDI objects. Call once after `window::create()`.
 pub fn init_gdi() {
-    ensure_cached_font();
+    let _ = gdi::rebuild_gdi();
 }
 
 /// Initialize context menu state. Call once after `window::create()`.
@@ -392,45 +356,102 @@ pub fn sample_progress(downloaded_bytes: u64, instant: std::time::Instant) {
     SPEED_SAMPLER.lock().unwrap().sample(downloaded_bytes, instant);
 }
 
+/// Whether the transfer is currently paused via the context menu.
+/// 
+/// Consulted by `window::show()` so the throttled UI timer is not re-armed
+/// while a paused transfer is (re)displayed.
+pub fn is_paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
 /// Trigger a widget repaint. Called after state changes (progress, timer, etc.).
 pub fn repaint() -> std::io::Result<()> {
     let hwnd = get_hwnd();
     // SAFETY: invalidating the widget window with a null rect invalidates the
     // entire client area.
     unsafe {
-        let _ = InvalidateRect(hwnd, std::ptr::null(), TRUE);
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 1);
     }
     Ok(())
 }
 
-/// Handle Pause/Resume toggle from context menu.
-fn handle_pause_resume(_hwnd: HWND) {
-    // SAFETY: `OutputDebugStringW` is called with a 'static wide string literal.
-    unsafe { OutputDebugStringW(windows_sys::core::w!("DTray: Context menu Pause/Resume toggled\n")) };
+/// Set the paused state, disarming/arming the UI timer and repainting once.
+/// 
+/// Pausing disarms the throttled timer so no progress work happens while
+/// frozen; resuming re-arms it. Either way the widget repaints so the menu
+/// checkmark and the "Paused" label reflect the new state immediately.
+fn set_paused(hwnd: HWND, paused: bool) {
+    PAUSED.store(paused, Ordering::Relaxed);
+    // SAFETY: `hwnd` is the widget window; `KillTimer`/`SetTimer` operate on the
+    // fixed `TIMER_ID` with a `None` callback.
+    unsafe {
+        if paused {
+            let _ = KillTimer(hwnd, TIMER_ID);
+        } else {
+            SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
+        }
+    }
     let _ = repaint();
 }
 
-/// Handle Open Folder from context menu.
+/// Handle Open Folder from context menu: reveal the download destination.
 fn handle_open_folder() {
+    let dir = downloads_dir();
     // SAFETY: `OutputDebugStringW` is called with a 'static wide string literal.
     unsafe { OutputDebugStringW(windows_sys::core::w!("DTray: Open Folder activated\n")) };
-    let _ = std::process::Command::new("explorer")
-        .arg("/select,")
-        .arg(std::env::var("LOCALAPPDATA").unwrap_or_default() + "\\DTray")
-        .spawn();
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
 }
 
-/// Handle Reset Position from context menu.
+/// Folder that "Open Folder" reveals: the user's `Downloads` directory when it
+/// exists, otherwise DTray's `%LOCALAPPDATA%\DTray` data folder.
+fn downloads_dir() -> std::path::PathBuf {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let downloads = std::path::Path::new(&profile).join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+    }
+    std::path::Path::new(&std::env::var("LOCALAPPDATA").unwrap_or_default()).join("DTray")
+}
+
+/// Handle Reset Position from context menu: move back to the bottom-right of the
+/// work area and persist the new position.
 fn handle_reset_position() {
-    // SAFETY: `OutputDebugStringW` is called with a 'static wide string literal.
-    unsafe { OutputDebugStringW(windows_sys::core::w!("DTray: Reset Position activated\n")) };
+    // SAFETY: `SetWindowPos` is called with the widget HWND and integer coords;
+    // `OutputDebugStringW` is called with a 'static wide string literal.
+    unsafe {
+        OutputDebugStringW(windows_sys::core::w!("DTray: Reset Position activated\n"));
+        let hwnd = get_hwnd();
+        let (_, _, right, bottom) = gdi::work_area();
+        let x = right - crate::widget::window::WIDGET_WIDTH - 16;
+        let y = bottom - crate::widget::window::WIDGET_HEIGHT - 16;
+        let _ = SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        gdi::save_and_clamp_pos(x, y);
+    }
 }
 
-/// Handle Hide from context menu.
+/// Handle Hide from context menu (hide + kill the UI timer).
 fn handle_hide() {
-    // SAFETY: `ShowWindow` is called with the widget HWND and `SW_HIDE`.
-    unsafe {
-        let _ = ShowWindow(get_hwnd(), SW_HIDE);
-        OutputDebugStringW(windows_sys::core::w!("DTray: Widget hidden via context menu\n"));
+    crate::widget::window::hide();
+    // SAFETY: `OutputDebugStringW` is called with a 'static wide string literal.
+    unsafe { OutputDebugStringW(windows_sys::core::w!("DTray: Widget hidden via context menu\n")) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pause_resume_label;
+
+    #[test]
+    fn pause_resume_label_is_state_aware() {
+        assert_eq!(pause_resume_label(false), "Pause");
+        assert_eq!(pause_resume_label(true), "Resume");
     }
 }

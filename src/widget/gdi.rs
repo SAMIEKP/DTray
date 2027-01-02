@@ -12,7 +12,7 @@
 //!   and `AccentColor` (`HKCU\Software\Microsoft\Windows\DWM`)
 //! - Persist dragged window position to `%LOCALAPPDATA%\DTray\` under `window_pos.json`
 
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CreateSolidBrush, DeleteObject, GetDC, ReleaseDC,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE,
@@ -22,10 +22,11 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    GetSystemMetrics, SystemParametersInfoW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
 };
 use std::path::Path;
 use std::fs;
+use std::sync::Mutex;
 use serde::{Serialize, Deserialize};
 
 /// Build a `COLORREF` (`0x00BBGGRR`) from 8-bit red/green/blue components.
@@ -186,41 +187,65 @@ pub fn write_persisted_pos(pos: &WindowPos) {
     let _ = fs::write(pos_file_path(), serde_json::to_string(pos).unwrap_or_default());
 }
 
-/// Ensure the persisted position is within `SPI_GETWORKAREA` (adjusted for DPI).
+/// Return the primary monitor work area as `(left, top, right, bottom)`.
 /// 
-/// If the saved position falls outside the work area, it is clamped to the
-/// nearest valid edge. This handles multi-monitor/DPI changes gracefully.
-fn clamp_pos_to_workarea(pos: &mut WindowPos) {
-    // SAFETY: `GetSystemMetrics` takes no pointers and returns an i32 metric.
+/// Uses `SPI_GETWORKAREA` (excludes the taskbar), falling back to the primary
+/// screen metrics if the query fails.
+pub fn work_area() -> (i32, i32, i32, i32) {
+    // SAFETY: `SystemParametersInfoW` fills the caller-owned `RECT` for
+    // `SPI_GETWORKAREA`; no other pointers are involved.
     unsafe {
-        // Use virtual screen metrics for multi-monitor awareness
-        let cx_screen = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let cy_screen = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-
-        // Clamp x
-        if pos.x < 0 {
-            pos.x = 0;
-        }
-        if pos.x as u32 + 300 > cx_screen as u32 {
-            pos.x = cx_screen - 300; // widget width approx
-        }
-
-        // Clamp y
-        if pos.y < 0 {
-            pos.y = 0;
-        }
-        if pos.y as u32 + 80 > cy_screen as u32 {
-            pos.y = cy_screen - 80; // widget height approx
+        let mut rect = RECT::default();
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut rect as *mut RECT as *mut core::ffi::c_void,
+            0,
+        );
+        if ok != 0 {
+            (rect.left, rect.top, rect.right, rect.bottom)
+        } else {
+            (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
         }
     }
+}
+
+/// Clamp a widget origin `(x, y)` of size `(w, h)` to the primary work area.
+/// 
+/// If the origin falls outside the work area it is nudged back to the nearest
+/// valid edge, so the widget stays reachable across DPI/monitor changes.
+pub fn clamp_to_workarea(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let (left, top, right, bottom) = work_area();
+
+    let mut cx = x;
+    let mut cy = y;
+    if cx + w > right {
+        cx = right - w;
+    }
+    if cx < left {
+        cx = left;
+    }
+    if cy + h > bottom {
+        cy = bottom - h;
+    }
+    if cy < top {
+        cy = top;
+    }
+
+    (cx, cy)
 }
 
 /// Save and clamp the window position, then persist to disk.
 /// 
 /// Call this from the drag-end handler or on widget close.
 pub fn save_and_clamp_pos(x: i32, y: i32) {
-    let mut pos = WindowPos { x, y, valid: true };
-    clamp_pos_to_workarea(&mut pos);
+    let (cx, cy) = clamp_to_workarea(
+        x,
+        y,
+        crate::widget::window::WIDGET_WIDTH,
+        crate::widget::window::WIDGET_HEIGHT,
+    );
+    let pos = WindowPos { x: cx, y: cy, valid: true };
     write_persisted_pos(&pos);
 }
 
@@ -228,41 +253,54 @@ pub fn save_and_clamp_pos(x: i32, y: i32) {
 // Cached GDI objects
 // ---------------------------------------------------------------------------
 
-/// Cached brush for widget background, themed (light/dark).
+/// Cached brush for the widget background, themed (light/dark).
 /// 
-/// GDI handles are raw pointers and so are stored as `usize` to keep the
-/// enclosing `OnceLock` `Sync`. Created on first use; refreshed on
-/// `WM_SETTINGCHANGE`. Destroyed on `WM_DESTROY`.
-static CACHED_BRUSH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// GDI handles are raw pointers, so they are stored as `usize` to keep the
+/// static `Sync`. A `Mutex` is used instead of a `OnceLock` because theme
+/// rebuilds must be able to *replace* the handle (a `OnceLock` can never be
+/// reset, which made `rebuild_gdi` delete a handle that could not be recreated).
+static CACHED_BRUSH: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Cached accent brush used for the progress fill (system accent color).
+static CACHED_ACCENT_BRUSH: Mutex<Option<usize>> = Mutex::new(None);
 
 /// Cached font for widget text.
-/// 
-/// Created on first use via `gdi::ensure_cached_font()`; destroyed on
-/// `WM_DESTROY`. Used by the WndProc for drawing progress text.
-static CACHED_FONT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static CACHED_FONT: Mutex<Option<usize>> = Mutex::new(None);
 
-/// Ensure the cached brush exists, refreshing it if the theme has changed.
+/// Ensure the cached background and accent brushes exist.
 /// 
-/// Call from `WM_SETTINGCHANGE` handler or at widget init.
+/// The background follows the system light/dark theme; the accent brush uses
+/// the DWM `AccentColor` (falling back to a sensible blue when unavailable).
 pub fn ensure_cached_brush() -> std::io::Result<()> {
-    // SAFETY: `CreateSolidBrush` returns a fresh GDI handle which is stored for
-    // the widget lifetime; the accent color read is a plain integer value.
+    // SAFETY: `CreateSolidBrush` returns a fresh GDI handle stored for the widget
+    // lifetime (or until the next theme rebuild); the registry reads return
+    // plain integers.
     unsafe {
         let light = is_light_theme();
+
+        let bg_color = if light { rgb(255, 255, 255) } else { rgb(32, 32, 32) };
+        let mut bg = CACHED_BRUSH.lock().unwrap();
+        if bg.is_none() {
+            *bg = Some(CreateSolidBrush(bg_color) as usize);
+        }
+        drop(bg);
+
         let accent = read_accent_color();
-        let _ = abgr_to_colorref(accent);
-
-        // Choose brush color based on theme
-        let brush_color = if light { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
-
-        let brush = CreateSolidBrush(brush_color);
-        CACHED_BRUSH.get_or_init(|| brush as usize);
+        let accent_color = if accent == 0 {
+            if light { rgb(0, 120, 215) } else { rgb(0, 153, 255) }
+        } else {
+            abgr_to_colorref(accent)
+        };
+        let mut accent_brush = CACHED_ACCENT_BRUSH.lock().unwrap();
+        if accent_brush.is_none() {
+            *accent_brush = Some(CreateSolidBrush(accent_color) as usize);
+        }
 
         Ok(())
     }
 }
 
-/// Return the cached HBRUSH for widget background painting.
+/// Return the cached HBRUSH for the widget background.
 /// 
 /// The caller must not delete this handle; ownership is retained by this module.
 /// 
@@ -270,7 +308,23 @@ pub fn ensure_cached_brush() -> std::io::Result<()> {
 /// 
 /// Panics if the brush has not been initialized (call `ensure_cached_brush()` first).
 pub fn get_cached_brush() -> HBRUSH {
-    *CACHED_BRUSH.get().expect("Cached brush not initialized; call `ensure_cached_brush()` first") as HBRUSH
+    CACHED_BRUSH
+        .lock()
+        .unwrap()
+        .expect("Cached brush not initialized; call `ensure_cached_brush()` first") as HBRUSH
+}
+
+/// Return the cached HBRUSH for the accent progress fill.
+/// 
+/// # Panics
+/// 
+/// Panics if the brush has not been initialized (call `ensure_cached_brush()` first).
+pub fn get_cached_accent_brush() -> HBRUSH {
+    CACHED_ACCENT_BRUSH
+        .lock()
+        .unwrap()
+        .expect("Cached accent brush not initialized; call `ensure_cached_brush()` first")
+        as HBRUSH
 }
 
 /// Ensure the cached font exists.
@@ -278,7 +332,8 @@ pub fn ensure_cached_font() -> std::io::Result<()> {
     // SAFETY: `CreateFontW` returns a fresh GDI handle stored for the widget
     // lifetime; `GetDC`/`ReleaseDC` are balanced within this call.
     unsafe {
-        if CACHED_FONT.get().is_some() {
+        let mut slot = CACHED_FONT.lock().unwrap();
+        if slot.is_some() {
             return Ok(()); // already created
         }
 
@@ -302,8 +357,7 @@ pub fn ensure_cached_font() -> std::io::Result<()> {
             std::ptr::null(), // lpszFaceName = default GUI font
         );
 
-        CACHED_FONT.get_or_init(|| hfont as usize);
-
+        *slot = Some(hfont as usize);
         ReleaseDC(hwnd, hdc);
 
         Ok(())
@@ -318,25 +372,32 @@ pub fn ensure_cached_font() -> std::io::Result<()> {
 /// 
 /// Panics if the font has not been initialized.
 pub fn get_cached_font() -> HFONT {
-    *CACHED_FONT.get().expect("Cached font not initialized") as HFONT
+    CACHED_FONT
+        .lock()
+        .unwrap()
+        .expect("Cached font not initialized") as HFONT
 }
 
 // ---------------------------------------------------------------------------
 // Cleanup on WM_DESTROY
 // ---------------------------------------------------------------------------
 
-/// Delete the cached brush and font, releasing GDI handles.
+/// Delete the cached brushes and font, releasing GDI handles.
 /// 
 /// Call from the WM_DESTROY wndproc handler.
 pub fn cleanup_gdi() {
     // SAFETY: Each handle was produced by `CreateSolidBrush`/`CreateFontW` in this
-    // module and is deleted at most once before being cleared.
+    // module and is taken (and deleted) at most once.
     unsafe {
-        if let Some(brush) = CACHED_BRUSH.get().copied() {
+        if let Some(brush) = CACHED_BRUSH.lock().unwrap().take() {
             let _ = DeleteObject(brush as HBRUSH);
         }
 
-        if let Some(font) = CACHED_FONT.get().copied() {
+        if let Some(brush) = CACHED_ACCENT_BRUSH.lock().unwrap().take() {
+            let _ = DeleteObject(brush as HBRUSH);
+        }
+
+        if let Some(font) = CACHED_FONT.lock().unwrap().take() {
             let _ = DeleteObject(font as HFONT);
         }
     }
@@ -348,11 +409,8 @@ pub fn cleanup_gdi() {
 
 /// Rebuild cached GDI objects when system theme/accent changes.
 /// 
-/// Typically called from the `WM_SETTINGCHANGE` wndproc case; it deletes
-/// the old brush/font and creates fresh ones adapted to the new theme.
-/// 
-/// Brush color is refreshed (light/dark + accent) without re-creating the
-/// font (font is widget-size DPI-scaled and changes less frequently).
+/// Called from the `WM_SETTINGCHANGE` wndproc case; deletes the old
+/// brush/font and creates fresh ones adapted to the new theme/accent.
 pub fn rebuild_gdi() -> std::io::Result<()> {
     cleanup_gdi();
     ensure_cached_brush()?;

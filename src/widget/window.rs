@@ -14,18 +14,27 @@
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    IsWindowVisible, RegisterClassW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    CW_USEDEFAULT, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, MSG, SW_HIDE,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindowVisible, KillTimer,
+    RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
-use windows_sys::Win32::Graphics::Gdi::{GetStockObject, WHITE_BRUSH};
 use std::sync::OnceLock;
 
 /// Window class name constant.
 const WND_CLASS: windows_sys::core::PCWSTR = windows_sys::core::w!("DTrayWidget_v1");
+
+/// Widget width in pixels (logical). Used for sizing and work-area clamping.
+pub const WIDGET_WIDTH: i32 = 220;
+/// Widget height in pixels (logical). Used for sizing and work-area clamping.
+pub const WIDGET_HEIGHT: i32 = 48;
+
+/// Timer id used for throttled UI sampling (speed/ETA).
+pub const TIMER_ID: usize = 1;
+/// Sampling interval in milliseconds (AGENTS.md budget: 250–500 ms).
+pub const TIMER_INTERVAL_MS: u32 = 300;
 
 /// Global HWND singleton — one window for the entire application lifetime.
 /// 
@@ -33,19 +42,6 @@ const WND_CLASS: windows_sys::core::PCWSTR = windows_sys::core::w!("DTrayWidget_
 /// so it is stored as a `usize` inside a `OnceLock` to keep the static `Sync`.
 /// Created on first access; cleared on `destroy()`.
 static HWND_GLOBAL: OnceLock<usize> = OnceLock::new();
-
-/// Window procedure delegate. In a real app this would be a static mutable
-/// callback or via `WndProc` pattern. Here we route to the static handler.
-extern "system" fn wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: windows_sys::Win32::Foundation::WPARAM,
-    lparam: windows_sys::Win32::Foundation::LPARAM,
-) -> windows_sys::Win32::Foundation::LRESULT {
-    // SAFETY: `DefWindowProcW` is called with the handles/parameters passed in by
-    // the OS for this window; no additional invariants are required.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
 
 /// Register the `DTrayWidget_v1` window class.
 /// 
@@ -56,13 +52,16 @@ pub fn register_class() -> std::io::Result<()> {
     unsafe {
         let wc = WNDCLASSW {
             style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wndproc),
+            // Route messages to the real handler in `widget::wndproc`.
+            lpfnWndProc: Some(crate::widget::wndproc::wndproc_router),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: GetModuleHandleW(std::ptr::null()),
             hIcon: std::ptr::null_mut(),
             hCursor: std::ptr::null_mut(),
-            hbrBackground: GetStockObject(WHITE_BRUSH),
+            // Null background: the widget paints its own themed background, so we
+            // must not let the class brush erase to white on a dark theme.
+            hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: WND_CLASS,
         };
@@ -86,15 +85,19 @@ pub fn create() -> std::io::Result<HWND> {
         // Ensure class is registered (idempotent)
         register_class()?;
 
+        // Restore the persisted drag position (clamped) or default to the
+        // bottom-right corner of the work area.
+        let (x, y) = initial_position();
+
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             WND_CLASS,
             windows_sys::core::w!("DTray"), // window title
             WS_POPUP,                       // no WS_CAPTION, no border
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            x,
+            y,
+            WIDGET_WIDTH,
+            WIDGET_HEIGHT,
             std::ptr::null_mut(), // parent = none
             std::ptr::null_mut(), // menu
             GetModuleHandleW(std::ptr::null()),
@@ -112,12 +115,52 @@ pub fn create() -> std::io::Result<HWND> {
             (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize,
         );
 
-        // Show the window (initially hidden; shown when transfer starts)
+        // Start hidden ("hidden = quiet"); `show()` reveals it on active transfer.
         ShowWindow(hwnd, SW_HIDE);
 
         // Store globally as a usize (HWND is a raw pointer, not Send/Sync)
         HWND_GLOBAL.get_or_init(|| hwnd as usize);
         Ok(hwnd)
+    }
+}
+
+/// Compute the widget's initial position: the persisted drag position if one
+/// exists (clamped to the work area), otherwise the bottom-right of the work
+/// area with a small margin.
+fn initial_position() -> (i32, i32) {
+    if let Some(pos) = crate::widget::gdi::read_persisted_pos() {
+        if pos.valid {
+            return crate::widget::gdi::clamp_to_workarea(pos.x, pos.y, WIDGET_WIDTH, WIDGET_HEIGHT);
+        }
+    }
+    let (_, _, right, bottom) = crate::widget::gdi::work_area();
+    (right - WIDGET_WIDTH - 16, bottom - WIDGET_HEIGHT - 16)
+}
+
+/// Show the widget without activating it and arm the throttled UI timer.
+/// 
+/// Per AGENTS.md the timer is only armed while the widget is visible/active.
+pub fn show() {
+    // SAFETY: `hwnd` is the widget window; `SW_SHOWNOACTIVATE` keeps the widget
+    // non-activating (it does not steal focus, matching `WS_EX_NOACTIVATE`).
+    unsafe {
+        let hwnd = get_hwnd();
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // Don't re-arm the throttled timer while the transfer is paused.
+        if !crate::widget::wndproc::is_paused() {
+            SetTimer(hwnd, TIMER_ID, TIMER_INTERVAL_MS, None);
+        }
+    }
+}
+
+/// Hide the widget and kill the UI timer ("hidden = quiet").
+pub fn hide() {
+    // SAFETY: `hwnd` is the widget window; `KillTimer` on an unarmed id is a
+    // no-op, so this is safe to call unconditionally.
+    unsafe {
+        let hwnd = get_hwnd();
+        ShowWindow(hwnd, SW_HIDE);
+        KillTimer(hwnd, TIMER_ID);
     }
 }
 

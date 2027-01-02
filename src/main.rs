@@ -20,8 +20,9 @@ mod widget;
 
 use std::env;
 use std::process;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, MSG,
 };
@@ -36,6 +37,15 @@ const SINGLE_INSTANCE_MUTEX: &str = "Local\\DTray_SingleInstance_v1";
 /// Application name string shown in the mutex title bar (optional, debugging aid).
 const APP_NAME: &str = "DTray";
 
+/// Win32 named-mutex handle held for the process lifetime.
+/// 
+/// The handle is intentionally never closed: when the last handle to a named
+/// mutex is closed, the kernel destroys the object, so a second instance would
+/// never observe `ERROR_ALREADY_EXISTS`. Stored as `isize` because `HANDLE`
+/// (`*mut c_void`) is neither `Send` nor `Sync`; it is only written once, at
+/// startup, before the message loop runs.
+static INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+
 /// Entry point.
 /// 
 /// 1. Enforces single instance via Win32 CreateMutexW.
@@ -48,8 +58,7 @@ const APP_NAME: &str = "DTray";
 fn main() {
     // --- Single-instance enforcement via Win32 CreateMutexW ---
     // SAFETY: `mutex_name` is a valid NUL-terminated wide string; a null
-    // `SECURITY_ATTRIBUTES` pointer requests default security. The returned
-    // handle is closed exactly once before this block ends.
+    // `SECURITY_ATTRIBUTES` pointer requests default security.
     unsafe {
         let mutex_name: Vec<u16> = SINGLE_INSTANCE_MUTEX
             .encode_utf16()
@@ -61,15 +70,24 @@ fn main() {
             mutex_name.as_ptr(),
         );
 
-        // If another instance owns the mutex, exit
-        if windows_sys::Win32::Foundation::GetLastError() == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+        if mutex_handle.is_null() {
+            eprintln!(
+                "{APP_NAME}: failed to create single-instance mutex (error {})",
+                GetLastError()
+            );
+            process::exit(1);
+        }
+
+        // `CreateMutexW` sets ERROR_ALREADY_EXISTS when the named mutex already
+        // existed — i.e. another instance is running.
+        if GetLastError() == ERROR_ALREADY_EXISTS {
             eprintln!("{APP_NAME}: another instance is already running.");
             CloseHandle(mutex_handle);
             process::exit(1);
         }
 
-        // Clean handle
-        CloseHandle(mutex_handle);
+        // Keep the handle open for the whole process lifetime (see INSTANCE_MUTEX).
+        INSTANCE_MUTEX.store(mutex_handle as isize, Ordering::SeqCst);
     }
 
     // --- Parse CLI arguments ---
@@ -92,7 +110,7 @@ fn main() {
         process::exit(0);
     }
 
-    let url = &args[1];
+    let url = args[1].clone();
 
     // --- Initialize widget ---
     // This creates the HWND with WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
@@ -102,64 +120,28 @@ fn main() {
         process::exit(1);
     }
 
-    // Initialize GDI resources (cached font/brush)
-    if let Err(e) = crate::widget::gdi::ensure_cached_brush() {
-        eprintln!("Failed to initialize GDI brush: {e}");
+    // Initialize GDI resources (cached themed background/accent brushes + font)
+    if let Err(e) = crate::widget::gdi::rebuild_gdi() {
+        eprintln!("Failed to initialize GDI resources: {e}");
         // Continue anyway; widget may still be usable
     }
-    if let Err(e) = crate::widget::gdi::ensure_cached_font() {
-        eprintln!("Failed to initialize GDI font: {e}");
-    }
+
+    // Show the widget (non-activating) and arm the throttled UI timer.
+    crate::widget::window::show();
 
     // --- Initiate download ---
-    // In a real implementation this would spawn a download thread using the
-    // engine (src/engine/). For now we simulate a download with a dummy URL
-    // and progress forwarding.
+    // A full implementation would spawn `engine::downloader::start_download()`
+    // here. For now the widget's WM_TIMER drives a single dummy-progress
+    // animation (byte counter → EMA speed/ETA → accent bar), so the
+    // non-activating UI can be exercised end-to-end without a network stack.
+    // Driving it from a second background thread as well would race on the
+    // shared `SpeedSampler` with inconsistent byte counts.
     eprintln!("Starting download of: {url}");
-    
-    // Simulate a download with progress updates
-    simulate_download(url);
 
     // --- Enter the message loop ---
     // This processes Window messages (WM_PAINT, WM_TIMER, etc.) and keeps
     // the widget alive and responsive.
-    enter_message_loop(Some(url));
-}
-
-/// ---------------------------------------------------------------------------
-// Dummy download simulation for CLI testing
-// ---------------------------------------------------------------------------
-/// Simulates a download of `url` with progress updates forwarded to the widget.
-// 
-/// In a production build this would use `engine::downloader::start_download()`.
-// 
-// For now we just emit a few progress samples and enter the message loop.
-fn simulate_download(_url: &str) {
-    // Use the engine's SpeedSampler to keep the widget's EMA speed/ETA logic exercised.
-    use crate::engine::speed_sampler::SpeedSampler;
-    use std::time::Instant;
-
-    let _sampler = SpeedSampler::new();
-    let _start_instant = Instant::now();
-    
-    // Simulate downloading 8192 bytes in steps, every 300 ms (matching TIMER_INTERVAL_MS)
-    let total_bytes = 8192u64;
-    let step_bytes = 1024u64;
-    let mut downloaded = 0u64;
-
-    while downloaded < total_bytes {
-        // Sample progress: advance `step_bytes` and record with current instant
-        let now = Instant::now();
-        downloaded = downloaded.saturating_add(step_bytes);
-        crate::widget::sample_progress(downloaded, now);
-        
-        // Sleep briefly to simulate time passing (in a real app the timer fires via WM_TIMER)
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    }
-    
-    // Ensure final state is painted
-    crate::widget::sample_progress(total_bytes, Instant::now());
-    let _ = crate::widget::repaint();
+    enter_message_loop(Some(url.as_str()));
 }
 
 // ---------------------------------------------------------------------------

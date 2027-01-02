@@ -17,5 +17,3 @@ pub mod wndproc;
 pub mod gdi;
 pub mod drag;
 pub mod window;
-
-pub use wndproc::{repaint, sample_progress};
