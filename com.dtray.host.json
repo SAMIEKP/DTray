@@ -1,0 +1,10 @@
+{
+  "name": "com.dtray.host",
+  "description": "Native messaging host for DTray browser extension bridge",
+  "type": "stdio",
+  "path": "C:\\\\Users\\\\KAPALAMULA'S\\\\OneDrive\\\\Documents\\\\DTray\\\\dtray.exe",
+  "allowed_origins": [
+    "chrome-extension://com.dtray.extension",
+    "edge-extension://com.dtray.extension"
+  ]
+}
