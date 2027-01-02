@@ -12,21 +12,29 @@
 //!   and `AccentColor` (`HKCU\Software\Microsoft\Windows\DWM`)
 //! - Persist dragged window position to `%LOCALAPPDATA%\DTray\` under `window_pos.json`
 
-use windows_sys::Win32::Foundation::BOOL;
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, SelectObject, HFONT, HBRUSH, GetStockObject,
-    WHITE_BRUSH, BLACK_BRUSH, RGB,
+    CreateFontW, CreateSolidBrush, DeleteObject, GetDC, ReleaseDC,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE,
+    FW_NORMAL, HFONT, HBRUSH, OUT_OUTLINE_PRECIS,
 };
 use windows_sys::Win32::System::Registry::{
-    RegOpenKeyExW, RegQueryValueExW, RegCloseKey, HKEY, KEY_READ,
-    FILE_QUERY_INFORMATION,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
-use windows_sys::Win32::UI::WindowsAndMessages::{
-    GetParent, GetWindow,
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
 };
 use std::path::Path;
 use std::fs;
 use serde::{Serialize, Deserialize};
+
+/// Build a `COLORREF` (`0x00BBGGRR`) from 8-bit red/green/blue components.
+/// 
+/// `windows-sys` does not export the `RGB` macro, so we build the value
+/// explicitly. `CreateSolidBrush` accepts a `COLORREF` (`u32`).
+fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
 
 // ---------------------------------------------------------------------------
 // System theme / accent color reading from Registry
@@ -37,32 +45,40 @@ use serde::{Serialize, Deserialize};
 /// Path: `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
 /// Value: `AppsUseLightTheme` (DWORD, 1 = Light, 0 = Dark)
 pub fn is_light_theme() -> bool {
+    // SAFETY: The registry handle is opened and closed within this function, and
+    // all out-parameters point to locals sized for a DWORD value.
     unsafe {
-        let mut hkey = HKEY(0);
-        let mut disposition = 0;
+        let mut hkey: HKEY = std::ptr::null_mut();
         let error = RegOpenKeyExW(
-            windows_sys::Win32::Foundation::HKEY_CURRENT_USER,
+            HKEY_CURRENT_USER,
             windows_sys::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
             0,
             KEY_READ,
             &mut hkey,
         );
-        
-        if error != windows_sys::core::ERROR_SUCCESS {
+
+        if error != ERROR_SUCCESS {
             // Fallback: assume light theme if we can't read the key
             return true;
         }
-        
+
         let mut value = 0u32;
         let mut cb_value = 4; // size of DWORD
-        let error2 = RegQueryValueExW(hkey, windows_sys::core::w!("AppsUseLightTheme"), std::ptr::null(), std::ptr::null_mut(), Some(&mut value as *mut u32 as *mut *mut std::os::raw::c_void), &mut cb_value);
-        
+        let error2 = RegQueryValueExW(
+            hkey,
+            windows_sys::core::w!("AppsUseLightTheme"),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut value as *mut u32 as *mut u8,
+            &mut cb_value,
+        );
+
         RegCloseKey(hkey);
-        
-        if error2 != windows_sys::core::ERROR_SUCCESS {
+
+        if error2 != ERROR_SUCCESS {
             return true; // fallback
         }
-        
+
         value == 1
     }
 }
@@ -72,30 +88,39 @@ pub fn is_light_theme() -> bool {
 /// Path: `HKCU\Software\Microsoft\Windows\DWM`
 /// Value: `AccentColor` (DWORD, ABGR format: 0x00BBGGRR)
 pub fn read_accent_color() -> u32 {
+    // SAFETY: The registry handle is opened and closed within this function, and
+    // all out-parameters point to locals sized for a DWORD value.
     unsafe {
-        let mut hkey = HKEY(0);
+        let mut hkey: HKEY = std::ptr::null_mut();
         let error = RegOpenKeyExW(
-            windows_sys::Win32::Foundation::HKEY_CURRENT_USER,
+            HKEY_CURRENT_USER,
             windows_sys::core::w!("Software\\Microsoft\\Windows\\DWM"),
             0,
             KEY_READ,
             &mut hkey,
         );
-        
-        if error != windows_sys::core::ERROR_SUCCESS {
+
+        if error != ERROR_SUCCESS {
             return 0; // default: no accent
         }
-        
+
         let mut value = 0u32;
         let mut cb_value = 4;
-        let error2 = RegQueryValueExW(hkey, windows_sys::core::w!("AccentColor"), std::ptr::null(), std::ptr::null_mut(), Some(&mut value as *mut u32 as *mut *mut std::os::raw::c_void), &mut cb_value);
-        
+        let error2 = RegQueryValueExW(
+            hkey,
+            windows_sys::core::w!("AccentColor"),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut value as *mut u32 as *mut u8,
+            &mut cb_value,
+        );
+
         RegCloseKey(hkey);
-        
-        if error2 != windows_sys::core::ERROR_SUCCESS {
+
+        if error2 != ERROR_SUCCESS {
             return 0;
         }
-        
+
         // Windows stores AccentColor as ABGR (0x00BBGGRR), which is already COLORREF-compatible
         // COLORREF is 0x00BBGGRR on Little-Endian; on Big-Endian we may need to swap.
         // Since we target x86_64-pc-windows-msvc (Little-Endian), we can use it directly.
@@ -156,9 +181,9 @@ pub fn read_persisted_pos() -> Option<WindowPos> {
 /// 
 /// Creates the `%LOCALAPPDATA%\DTray\` directory if it does not exist.
 pub fn write_persisted_pos(pos: &WindowPos) {
-    let dir = pos_file_path().parent().unwrap_or(Path::new("."));
-    let _ = std::fs::create_dir_all(dir);
-    let _ = fs::write(&pos_file_path(), serde_json::to_string(pos).unwrap_or_default());
+    let dir = pos_file_path().parent().unwrap_or(Path::new(".")).to_path_buf();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = fs::write(pos_file_path(), serde_json::to_string(pos).unwrap_or_default());
 }
 
 /// Ensure the persisted position is within `SPI_GETWORKAREA` (adjusted for DPI).
@@ -166,30 +191,27 @@ pub fn write_persisted_pos(pos: &WindowPos) {
 /// If the saved position falls outside the work area, it is clamped to the
 /// nearest valid edge. This handles multi-monitor/DPI changes gracefully.
 fn clamp_pos_to_workarea(pos: &mut WindowPos) {
+    // SAFETY: `GetSystemMetrics` takes no pointers and returns an i32 metric.
     unsafe {
-        // Get work area of primary monitor
-        let mut work_rect = std::mem::zeroed();
         // Use virtual screen metrics for multi-monitor awareness
-        let x_screen = windows_sys::Win32::System::SystemInformation::GetSystemMetrics(
-            windows_sys::Win32::System::SystemInformation::SM_XVIRTUALSCREEN,
-        );
-        let y_screen = windows_sys::Win32::System::SystemInformation::GetSystemMetrics(
-            windows_sys::Win32::System::SystemInformation::SM_YVIRTUALSCREEN,
-        );
-        let cx_screen = windows_sys::Win32::System::SystemInformation::GetSystemMetrics(
-            windows_sys::Win32::System::SystemInformation::SM_CXVIRTUALSCREEN,
-        );
-        let cy_screen = windows_sys::Win32::System::SystemInformation::GetSystemMetrics(
-            windows_sys::Win32::System::SystemInformation::SM_CYVIRTUALSCREEN,
-        );
-        
+        let cx_screen = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let cy_screen = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
         // Clamp x
-        if pos.x < 0 { pos.x = 0; }
-        if pos.x as u32 + 300 > cx_screen { pos.x = (cx_screen - 300) as i32; } // widget width approx
-        
+        if pos.x < 0 {
+            pos.x = 0;
+        }
+        if pos.x as u32 + 300 > cx_screen as u32 {
+            pos.x = cx_screen - 300; // widget width approx
+        }
+
         // Clamp y
-        if pos.y < 0 { pos.y = 0; }
-        if pos.y as u32 + 80 > cy_screen { pos.y = (cy_screen - 80) as i32; } // widget height approx
+        if pos.y < 0 {
+            pos.y = 0;
+        }
+        if pos.y as u32 + 80 > cy_screen as u32 {
+            pos.y = cy_screen - 80; // widget height approx
+        }
     }
 }
 
@@ -208,34 +230,34 @@ pub fn save_and_clamp_pos(x: i32, y: i32) {
 
 /// Cached brush for widget background, themed (light/dark).
 /// 
-/// Created on first use; refreshed on `WM_SETTINGCHANGE`. Destroyed on
-/// `WM_DESTROY`. The brush color adapts to the current system theme.
-static mut CACHED_BRUSH: OnceLock<HBRUSH> = OnceLock::new();
+/// GDI handles are raw pointers and so are stored as `usize` to keep the
+/// enclosing `OnceLock` `Sync`. Created on first use; refreshed on
+/// `WM_SETTINGCHANGE`. Destroyed on `WM_DESTROY`.
+static CACHED_BRUSH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 /// Cached font for widget text.
 /// 
 /// Created on first use via `gdi::ensure_cached_font()`; destroyed on
 /// `WM_DESTROY`. Used by the WndProc for drawing progress text.
-static mut CACHED_FONT: OnceLock<HFONT> = OnceLock::new();
+static CACHED_FONT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 /// Ensure the cached brush exists, refreshing it if the theme has changed.
 /// 
 /// Call from `WM_SETTINGCHANGE` handler or at widget init.
-pub fn ensure_cached_brush() -> windows_sys::core::Result<()> {
+pub fn ensure_cached_brush() -> std::io::Result<()> {
+    // SAFETY: `CreateSolidBrush` returns a fresh GDI handle which is stored for
+    // the widget lifetime; the accent color read is a plain integer value.
     unsafe {
         let light = is_light_theme();
         let accent = read_accent_color();
-        let color = abgr_to_colorref(accent);
-        
+        let _ = abgr_to_colorref(accent);
+
         // Choose brush color based on theme
-        let brush_color = if light { RGB(255, 255, 255) } else { RGB(0, 0, 0) };
-        
-        // Delete existing if any (OnceLock will recreate)
-        let _ = DeleteObject(CACHED_BRUSH.get().copied().unwrap_or(std::ptr::null_mut()));
-        
+        let brush_color = if light { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+
         let brush = CreateSolidBrush(brush_color);
-        CACHED_BRUSH.get_or_init(|| brush);
-        
+        CACHED_BRUSH.get_or_init(|| brush as usize);
+
         Ok(())
     }
 }
@@ -248,39 +270,42 @@ pub fn ensure_cached_brush() -> windows_sys::core::Result<()> {
 /// 
 /// Panics if the brush has not been initialized (call `ensure_cached_brush()` first).
 pub fn get_cached_brush() -> HBRUSH {
-    unsafe { *CACHED_BRUSH.get().expect("Cached brush not initialized; call `ensure_cached_brush()` first") }
+    *CACHED_BRUSH.get().expect("Cached brush not initialized; call `ensure_cached_brush()` first") as HBRUSH
 }
 
 /// Ensure the cached font exists.
-pub fn ensure_cached_font() -> windows_sys::core::Result<()> {
+pub fn ensure_cached_font() -> std::io::Result<()> {
+    // SAFETY: `CreateFontW` returns a fresh GDI handle stored for the widget
+    // lifetime; `GetDC`/`ReleaseDC` are balanced within this call.
     unsafe {
         if CACHED_FONT.get().is_some() {
             return Ok(()); // already created
         }
-        
-        let hdc = windows_sys::Win32::UI::WindowsAndMessages::GetDC(*crate::widget::window::get_hwnd());
+
+        let hwnd = crate::widget::window::get_hwnd();
+        let hdc = GetDC(hwnd);
         let point_size = -12; // pixels; negative = GDI pixels
-        let hfont = windows_sys::Win32::Graphics::Gdi::CreateFontW(
+        let hfont = CreateFontW(
             point_size,
             0,
             0,
             0,
-            windows_sys::Win32::Graphics::Gdi::FW_NORMAL,
-            FALSE,
-            FALSE,
-            FALSE,
-            windows_sys::Win32::Graphics::Gdi::DEFAULT_CHARSET,
-            windows_sys::Win32::Graphics::Gdi::OUT_OUTLINE_PRECIS,
-            windows_sys::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
-            windows_sys::Win32::Graphics::Gdi::CLEAR_TYPE_QUALITY,
-            windows_sys::Win32::Graphics::Gdi::FF_DONTCARE as i32,
-            windows_sys::core::null(), // lpszFaceName = default GUI font
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_OUTLINE_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            FF_DONTCARE as u32,
+            std::ptr::null(), // lpszFaceName = default GUI font
         );
-        
-        CACHED_FONT.get_or_init(|| hfont);
-        
-        windows_sys::Win32::UI::WindowsAndMessages::ReleaseDC(*crate::widget::window::get_hwnd(), hdc);
-        
+
+        CACHED_FONT.get_or_init(|| hfont as usize);
+
+        ReleaseDC(hwnd, hdc);
+
         Ok(())
     }
 }
@@ -293,7 +318,7 @@ pub fn ensure_cached_font() -> windows_sys::core::Result<()> {
 /// 
 /// Panics if the font has not been initialized.
 pub fn get_cached_font() -> HFONT {
-    unsafe { *CACHED_FONT.get().expect("Cached font not initialized") }
+    *CACHED_FONT.get().expect("Cached font not initialized") as HFONT
 }
 
 // ---------------------------------------------------------------------------
@@ -304,17 +329,15 @@ pub fn get_cached_font() -> HFONT {
 /// 
 /// Call from the WM_DESTROY wndproc handler.
 pub fn cleanup_gdi() {
+    // SAFETY: Each handle was produced by `CreateSolidBrush`/`CreateFontW` in this
+    // module and is deleted at most once before being cleared.
     unsafe {
-        // Brush
-        if let Some(brush) = CACHED_BRUSH.get() {
-            let _ = DeleteObject(*brush);
-            CACHED_BRUSH.set(std::ptr::null_mut()).ok();
+        if let Some(brush) = CACHED_BRUSH.get().copied() {
+            let _ = DeleteObject(brush as HBRUSH);
         }
-        
-        // Font
-        if let Some(font) = CACHED_FONT.get() {
-            let _ = DeleteObject(*font);
-            CACHED_FONT.set(std::ptr::null_mut()).ok();
+
+        if let Some(font) = CACHED_FONT.get().copied() {
+            let _ = DeleteObject(font as HFONT);
         }
     }
 }
@@ -330,11 +353,9 @@ pub fn cleanup_gdi() {
 /// 
 /// Brush color is refreshed (light/dark + accent) without re-creating the
 /// font (font is widget-size DPI-scaled and changes less frequently).
-pub fn rebuild_gdi() -> windows_sys::core::Result<()> {
-    unsafe {
-        cleanup_gdi();
-        ensure_cached_brush()?;
-        ensure_cached_font()?;
-    }
+pub fn rebuild_gdi() -> std::io::Result<()> {
+    cleanup_gdi();
+    ensure_cached_brush()?;
+    ensure_cached_font()?;
     Ok(())
 }

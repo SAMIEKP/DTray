@@ -13,11 +13,18 @@
 //! - Release profile: `opt-level = "z"`, `lto = true`, `codegen-units = 1`,
 //!   `panic = "abort"`, `strip = true`
 
+#[allow(dead_code)]
 mod engine;
+#[allow(dead_code)]
 mod widget;
 
 use std::env;
 use std::process;
+
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+};
 
 /// Mutex name for single-instance enforcement.
 /// 
@@ -40,23 +47,29 @@ const APP_NAME: &str = "DTray";
 ///    to the widget via `widget::sample_progress()` and `widget::repaint()`.
 fn main() {
     // --- Single-instance enforcement via Win32 CreateMutexW ---
+    // SAFETY: `mutex_name` is a valid NUL-terminated wide string; a null
+    // `SECURITY_ATTRIBUTES` pointer requests default security. The returned
+    // handle is closed exactly once before this block ends.
     unsafe {
-        let mutex_name: super::windows_sys::core::PCWSTR = super::windows_sys::core::w!("Local\\DTray_SingleInstance_v1");
+        let mutex_name: Vec<u16> = SINGLE_INSTANCE_MUTEX
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let mutex_handle = windows_sys::Win32::System::Threading::CreateMutexW(
-            None,
-            0,                       // not initially owned
-            mutex_name,
+            std::ptr::null(),       // default security attributes
+            0,                      // not initially owned
+            mutex_name.as_ptr(),
         );
-        
+
         // If another instance owns the mutex, exit
         if windows_sys::Win32::Foundation::GetLastError() == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
-            eprintln!("Another instance of DTray is already running.");
-            windows_sys::Win32::System::Threading::CloseHandle(mutex_handle);
+            eprintln!("{APP_NAME}: another instance is already running.");
+            CloseHandle(mutex_handle);
             process::exit(1);
         }
-        
+
         // Clean handle
-        windows_sys::Win32::System::Threading::CloseHandle(mutex_handle);
+        CloseHandle(mutex_handle);
     }
 
     // --- Parse CLI arguments ---
@@ -68,7 +81,6 @@ fn main() {
         println!("       dtray --help # this help message");
         // Enter message loop without a download
         enter_message_loop(None);
-        return;
     }
 
     if args[1] == "--help" || args[1] == "-h" {
@@ -122,13 +134,13 @@ fn main() {
 /// In a production build this would use `engine::downloader::start_download()`.
 // 
 // For now we just emit a few progress samples and enter the message loop.
-fn simulate_download(url: &str) {
+fn simulate_download(_url: &str) {
     // Use the engine's SpeedSampler to keep the widget's EMA speed/ETA logic exercised.
     use crate::engine::speed_sampler::SpeedSampler;
     use std::time::Instant;
 
-    let mut sampler = SpeedSampler::new();
-    let start_instant = Instant::now();
+    let _sampler = SpeedSampler::new();
+    let _start_instant = Instant::now();
     
     // Simulate downloading 8192 bytes in steps, every 300 ms (matching TIMER_INTERVAL_MS)
     let total_bytes = 8192u64;
@@ -139,14 +151,14 @@ fn simulate_download(url: &str) {
         // Sample progress: advance `step_bytes` and record with current instant
         let now = Instant::now();
         downloaded = downloaded.saturating_add(step_bytes);
-        let _ = crate::widget::sample_progress(downloaded, now);
+        crate::widget::sample_progress(downloaded, now);
         
         // Sleep briefly to simulate time passing (in a real app the timer fires via WM_TIMER)
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
     
     // Ensure final state is painted
-    let _ = crate::widget::sample_progress(total_bytes, Instant::now());
+    crate::widget::sample_progress(total_bytes, Instant::now());
     let _ = crate::widget::repaint();
 }
 
@@ -159,8 +171,10 @@ fn simulate_download(url: &str) {
 // 
 /// `download_url` is `Some(url)` if a download was triggered via CLI, `None` otherwise.
 fn enter_message_loop(download_url: Option<&str>) -> ! {
+    // SAFETY: `msg` is a properly sized, zero-initialized `MSG`; the Win32
+    // message-loop functions receive valid pointers/values for this thread.
     unsafe {
-        let mut msg = std::mem::zeroed();
+        let mut msg: MSG = std::mem::zeroed();
         
         // If a download was triggered, post a custom message to start it async
         if let Some(url) = download_url {
@@ -170,12 +184,12 @@ fn enter_message_loop(download_url: Option<&str>) -> ! {
         }
 
         // Main loop: GetMessage blocks until a message is available.
-        while GetMessageW(&mut msg, HWND::default(), 0, 0) != 0 {
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) != 0 {
             TranslateMessage(&msg);
-            DispatchMessageW(msg);
+            DispatchMessageW(&msg);
         }
 
         // Clean shutdown
-        process::exit(0 as i32);
+        process::exit(0);
     }
 }

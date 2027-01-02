@@ -42,7 +42,7 @@ impl SpeedSampler {
     /// 
     /// This provides a good balance between responsiveness and smoothing for
     /// typical download UIs.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             alpha: 0.2,
             last_instant: None,
@@ -88,7 +88,7 @@ impl SpeedSampler {
 
         let last = self.last_instant.unwrap();
         let elapsed = now.duration_since(last).as_secs_f64();
-        let delta_bytes = (downloaded_bytes as f64).saturating_sub(self.last_bytes as f64);
+        let delta_bytes = downloaded_bytes.saturating_sub(self.last_bytes) as f64;
 
         let speed = if elapsed > 0.0 {
             delta_bytes / elapsed
@@ -132,14 +132,9 @@ impl SpeedSampler {
     /// remaining bytes estimate possible).
     pub fn current(&self) -> (Option<f64>, Option<f64>) {
         let speed = self.ema_speed;
-        let eta = speed.map(|s| {
-            // ETA = remaining_bytes / speed.
-            // remaining_bytes is approximated from the download target minus
-            // downloaded. Callers should pass the total size separately or
-            // compute it from their download context.
-            // For this simple sampler we return None when remaining is unknown.
-            None
-        });
+        // ETA = remaining_bytes / speed, but remaining_bytes is not tracked
+        // here; callers should use `eta_for_remaining` with their known total.
+        let eta: Option<f64> = None;
         (speed, eta)
     }
 
@@ -190,7 +185,7 @@ mod tests {
         sampler.sample(1000, t1);
         assert_eq!(sampler.sample_count(), 2);
 
-        let (speed, eta) = sampler.current();
+        let (speed, _eta) = sampler.current();
         // EMA speed should be around 500 bytes/sec (1000/2), with alpha=0.2
         // ema = 0.2 * 500 + 0.8 * 0 (first sample had ema set to delta/1s = 0 initially)
         // Actually first sample sets ema to downloaded/1 = 0, then second sample:
@@ -216,7 +211,7 @@ mod tests {
 
     #[test]
     fn test_speed_sampler_eta_zero_remaining() {
-        let sampler = SpeedSampler::new();
+        let mut sampler = SpeedSampler::new();
         sampler.sample(1000, Instant::now());
         let eta = sampler.eta_for_remaining(0);
         assert_eq!(eta, Some(0.0));

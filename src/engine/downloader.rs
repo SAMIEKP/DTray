@@ -15,15 +15,12 @@
 //! - All public API is safe Rust.
 //! - Any `unsafe` isolation is inside `src/widget/`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
-
 /// Download lifecycle state, thread‑safe via AtomicU64 + dirty flag.
 /// 
 /// The `dirty` flag signals that progress has changed and the UI needs
 /// repainting (e.g. ETA/speed update). It is set on each state transition
 /// and cleared after the UI has sampled it.
-#[derive(Clone, Debug, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransferState {
     /// Download has not started.
     Idle,
@@ -49,12 +46,9 @@ impl TransferState {
     /// Advance the byte count and set the dirty flag.
     /// Only valid in `Running` state; otherwise a no‑op.
     pub fn advance(&mut self, bytes: u64) {
-        match self {
-            TransferState::Running(count) => {
-                *count = count.saturating_add(bytes);
-                // dirty flag is external; caller sets it after UI sample
-            }
-            _ => {}
+        if let TransferState::Running(count) = self {
+            *count = count.saturating_add(bytes);
+            // dirty flag is external; caller sets it after UI sample
         }
     }
 
@@ -115,7 +109,7 @@ pub struct Journal {
     /// Path to the `.part` file.
     part_path: std::path::PathBuf,
     /// Offsets that have already been written (for deduplication on resume).
-    written: tokio::sync::Mutex<Vec<u64>>,
+    written: std::sync::Mutex<Vec<u64>>,
 }
 
 impl Journal {
@@ -125,29 +119,29 @@ impl Journal {
         let _ = std::fs::create_dir_all(part_path.parent().unwrap_or(std::path::Path::new(".")));
         Self {
             part_path,
-            written: tokio::sync::Mutex::new(Vec::new()),
+            written: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     /// Query whether `offset` has already been written.
     /// Returns `true` if the offset is within any previously written range.
-    pub async fn is_written(&self, offset: u64) -> bool {
-        let written = self.written.lock().await;
+    pub fn is_written(&self, offset: u64) -> bool {
+        let written = self.written.lock().unwrap();
         written.contains(&offset)
     }
 
     /// Record that `offset`..`offset+len` bytes have been written.
     /// The caller must ensure the data was actually written to the file.
-    pub async fn mark_written(&self, offset: u64, len: u64) {
-        let mut written = self.written.lock().await;
+    pub fn mark_written(&self, offset: u64, _len: u64) {
+        let mut written = self.written.lock().unwrap();
         written.push(offset);
         written.sort();
         written.dedup();
     }
 
     /// Return the total number of bytes already written (max of recorded offsets + lengths).
-    pub async fn total_written(&self) -> u64 {
-        let written = self.written.lock().await;
+    pub fn total_written(&self) -> u64 {
+        let written = self.written.lock().unwrap();
         if written.is_empty() {
             return 0;
         }
@@ -167,27 +161,27 @@ impl Journal {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_journal_basic() {
+    #[test]
+    fn test_journal_basic() {
         let tmpdir = std::env::temp_dir();
         let part_path = tmpdir.join("test_journal.part");
         let journal = Journal::new(part_path.clone());
 
         // Initially nothing written
-        assert!(journal.is_written(0).await == false);
+        assert!(!journal.is_written(0));
 
         // Mark some offsets
-        journal.mark_written(0, 100).await;
-        journal.mark_written(200, 50).await;
+        journal.mark_written(0, 100);
+        journal.mark_written(200, 50);
 
         // Check that offset 0 and 200 are considered written
-        assert!(journal.is_written(0).await);
-        assert!(journal.is_written(200).await);
+        assert!(journal.is_written(0));
+        assert!(journal.is_written(200));
         // Offset 150 should not be written (we only recorded start offsets)
-        assert!(!journal.is_written(150).await);
+        assert!(!journal.is_written(150));
 
         // Total written estimate
-        let total = journal.total_written().await;
+        let total = journal.total_written();
         assert_eq!(total, 201); // max offset (200) + 1
 
         // Cleanup

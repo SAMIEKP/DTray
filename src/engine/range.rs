@@ -16,6 +16,7 @@
 /// 
 /// Safety:
 /// - All functions are safe Rust; network errors are propagated as `DownloadError`.
+///
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// An inclusive byte range [start, end].
@@ -57,13 +58,22 @@ impl RangeSet {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum ParseError {
-    #[error("invalid byte-range format: {0}")]
     InvalidFormat(String),
-    #[error("byte range start must be <= end")]
     StartGtEnd,
 }
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ParseError::InvalidFormat(s) => write!(f, "invalid byte-range format: {s}"),
+            ParseError::StartGtEnd => write!(f, "byte range start must be <= end"),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
 
 /// Parse a `Content-Range` or `Range` header value.
 /// Accepts formats: `bytes 0-499` or `bytes=0-499, 500-999`
@@ -74,7 +84,7 @@ pub fn parse_byte_range(header: &str) -> Result<RangeSet, ParseError> {
     }
 
     // Strip "bytes" prefix and optional "="
-    let range_str = header.strip_prefix("bytes").and_then(|s| s.trim_start_matches('=')).unwrap_or(header);
+    let range_str = header.strip_prefix("bytes").map(|s| s.trim_start_matches('=')).unwrap_or(header);
     let parts: Vec<&str> = range_str.split(',').collect();
     let mut ranges = RangeSet::default();
 
@@ -109,17 +119,19 @@ mod tests {
     fn test_parse_simple_range() {
         let result = parse_byte_range("bytes 0-499");
         assert!(result.is_ok());
-        assert_eq!(result.unwrap().len(), 1);
-        assert_eq!(result.unwrap().ranges()[0], ByteRange::new(0, 499));
+        let set = result.unwrap();
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.ranges()[0], ByteRange::new(0, 499));
     }
 
     #[test]
     fn test_parse_multi_range() {
         let result = parse_byte_range("bytes=0-499, 500-999");
         assert!(result.is_ok());
-        assert_eq!(result.unwrap().len(), 2);
+        let set = result.unwrap();
+        assert_eq!(set.len(), 2);
         assert_eq!(
-            result.unwrap().ranges(),
+            set.ranges(),
             &[
                 ByteRange::new(0, 499),
                 ByteRange::new(500, 999)
@@ -147,8 +159,10 @@ mod tests {
 
     #[test]
     fn test_combine_ranges() {
-        let a = RangeSet::from([ByteRange::new(0, 499)]);
-        let b = RangeSet::from([ByteRange::new(500, 999)]);
+        let mut a = RangeSet::default();
+        a.insert(ByteRange::new(0, 499));
+        let mut b = RangeSet::default();
+        b.insert(ByteRange::new(500, 999));
         let combined = combine_ranges(&a, &b);
         assert_eq!(combined.len(), 2);
     }

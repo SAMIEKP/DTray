@@ -7,7 +7,7 @@
 //! - `check_last_modified(server_lm: &str, client_lm: Option<&str>) -> Result<(), DownloadError>`
 //! - `etag_mismatch(server_etag: &str, client_etag: &str) -> DownloadError`
 
-use crate::downloader::DownloadError;
+use crate::engine::downloader::DownloadError;
 
 /// Validate that the server's ETag matches the client's cached ETag.
 /// 
@@ -15,7 +15,9 @@ use crate::downloader::DownloadError;
 /// If the ETags differ, returns a `Precondition` error that the caller
 /// should use to abort/reset the download.
 pub fn check_etag(server_etag: &str, client_etag: Option<&str>) -> Result<(), DownloadError> {
-    let client = client_etag.un_or("") ;
+    let Some(client) = client_etag else {
+        return Ok(());
+    };
     if server_etag != client {
         return Err(DownloadError::Precondition(format!(
             "ETag mismatch: server sent '{}', client had '{}'",
@@ -33,7 +35,9 @@ pub fn check_last_modified(
     server_lm: &str,
     client_last_modified: Option<&str>,
 ) -> Result<(), DownloadError> {
-    let client = client_last_modified.un_or("") ;
+    let Some(client) = client_last_modified else {
+        return Ok(());
+    };
     if server_lm != client {
         return Err(DownloadError::Precondition(format!(
             "Last-Modified mismatch: server sent '{}', client had '{}'",
@@ -51,7 +55,7 @@ pub fn etag_mismatch(server_etag: &str, client_etag: &str) -> DownloadError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::downloader::DownloadError;
+    use crate::engine::downloader::DownloadError;
 
     #[test]
     fn test_check_etag_match() {

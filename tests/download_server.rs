@@ -21,8 +21,7 @@
 //! For now this is a stub module; a real implementation would use `hyper` or
 //! `tokio::net::TcpListener` with custom request handling.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::io::Write;
 
 /// Configuration for the test download server.
@@ -77,7 +76,7 @@ impl DownloadServer {
 
     /// Return the local socket address (port number) the server is listening on.
     pub fn local_port(&self) -> u16 {
-        self.listener.local_addr().port()
+        self.listener.local_addr().expect("bound listener has a local address").port()
     }
 
     /// Run the server, accepting connections and handling requests until
@@ -104,8 +103,6 @@ fn handle_connection(
 ) -> std::io::Result<()> {
     use std::io::BufRead;
     
-    let remote_addr = stream.peer_addr().unwrap();
-    
     // Read the request
     let mut reader = std::io::BufReader::new(&stream);
     
@@ -114,14 +111,13 @@ fn handle_connection(
     reader.read_line(&mut request_line)?;
     
     // Parse method and path from request line (e.g., "GET /downloads/testfile.iso HTTP/1.1")
-    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 3 {
-        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        let _ = (&stream).write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
         return Ok(());
     }
     
     let method = parts[0];
-    let path = parts[1];
     
     // Read headers
     let mut headers = std::collections::HashMap::new();
@@ -149,7 +145,7 @@ fn handle_connection(
     };
     
     // Send response
-    let _ = stream.write_all(&response);
+    let _ = (&stream).write_all(&response);
     
     Ok(())
 }
@@ -157,14 +153,12 @@ fn handle_connection(
 fn parse_range_header(range_str: &str, file_size: u64) -> (u64, u64, String) {
     // Parse "bytes=0-499" or similar
     let range_str = range_str.trim();
-    if range_str.starts_with("bytes=") {
-        let range_part = &range_str["bytes=".len()..];
+    if let Some(range_part) = range_str.strip_prefix("bytes=") {
         if let Some((start_str, end_str)) = range_part.split_once('-') {
             if let (Ok(start), Ok(end)) = (start_str.parse::<u64>(), end_str.parse::<u64>()) {
                 // Clamp to file size
                 let actual_end = std::cmp::min(end, file_size.saturating_sub(1));
                 let actual_start = std::cmp::max(start, 0u64);
-                let length = (actual_end.saturating_add(1)).saturating_sub(actual_start as u64);
                 
                 let content_range = format!("bytes {}-{}/{}", actual_start, actual_end, file_size);
                 (actual_start, actual_end, content_range)
@@ -254,7 +248,7 @@ fn handle_head_request(
     if let Ok(str_response) = std::str::from_utf8(&get_response) {
         if let Some(pos) = str_response.find("\r\n\r\n") {
             // Return just the headers up to and including \r\n\r\n
-            str_response[..pos + 4].as_bytes().to_vec()
+            str_response.as_bytes()[..pos + 4].to_vec()
         } else {
             get_response
         }
