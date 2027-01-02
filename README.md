@@ -1,4 +1,4 @@
-# DTray
+                             ## DTray
 
 A minimal, low-overhead Windows download manager written in Rust with a **single floating progress widget** (`DTrayWidget_v1`) that adapts automatically to Windows Dark/Light mode and system accent colors.
 
