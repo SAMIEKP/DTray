@@ -171,6 +171,14 @@ pub fn get_hwnd() -> HWND {
     }) as HWND
 }
 
+/// Return the global HWND if it has been created, otherwise `None`.
+/// 
+/// Unlike [`get_hwnd`] this never panics, so it is safe to call from background
+/// threads (e.g. the IPC listener) that may run before a window exists.
+pub fn try_get_hwnd() -> Option<HWND> {
+    HWND_GLOBAL.get().map(|stored| *stored as HWND)
+}
+
 /// Safely destroy the widget window.
 /// 
 /// Posts WM_DESTROY and clears the global. Safe to call multiple times.

@@ -18,6 +18,9 @@ mod engine;
 #[allow(dead_code)]
 mod widget;
 
+mod ipc;
+mod nativemessaginghost;
+
 use std::env;
 use std::process;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -56,6 +59,41 @@ static INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
 /// 4. Enters the Win32 message loop, forwarding download progress
 ///    to the widget via `widget::sample_progress()` and `widget::repaint()`.
 fn main() {
+    let args: Vec<String> = env::args().collect();
+
+    // --- Browser native messaging host mode ---
+    // Handled before the single-instance mutex: the host is a separate,
+    // short-lived process spawned by the browser and must not be blocked by the
+    // GUI instance's mutex.
+    if args.iter().any(|a| a == "--native-host") {
+        process::exit(nativemessaginghost::run());
+    }
+
+    // --- One-time native messaging manifest registration (Chrome/Edge/Firefox) ---
+    if let Some(pos) = args.iter().position(|a| a == "--register-host") {
+        let extension_ids: Vec<String> = args[pos + 1..]
+            .iter()
+            .filter(|a| !a.starts_with("--"))
+            .cloned()
+            .collect();
+        match nativemessaginghost::register(&extension_ids) {
+            Ok(()) => process::exit(0),
+            Err(e) => {
+                eprintln!("{APP_NAME}: registration failed: {e}");
+                process::exit(1);
+            }
+        }
+    }
+    if args.iter().any(|a| a == "--unregister-host") {
+        match nativemessaginghost::unregister() {
+            Ok(()) => process::exit(0),
+            Err(e) => {
+                eprintln!("{APP_NAME}: unregistration failed: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
     // --- Single-instance enforcement via Win32 CreateMutexW ---
     // SAFETY: `mutex_name` is a valid NUL-terminated wide string; a null
     // `SECURITY_ATTRIBUTES` pointer requests default security.
@@ -91,26 +129,13 @@ fn main() {
     }
 
     // --- Parse CLI arguments ---
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        // No URL supplied — just show the widget (headless mode)
-        println!("DTray — minimal Windows download manager (headless mode)");
-        println!("Usage: dtray <url>   # start a resumable download");
-        println!("       dtray --help # this help message");
-        // Enter message loop without a download
-        enter_message_loop(None);
-    }
-
-    if args[1] == "--help" || args[1] == "-h" {
-        println!("DTray — minimal Windows download manager");
-        println!();
-        println!("Usage:");
-        println!("  dtray <url>           Start a resumable HTTP download of <url>");
-        println!("  dtray --help          Show this help message");
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
         process::exit(0);
     }
 
-    let url = args[1].clone();
+    // The first non-flag argument, if any, is the URL to download.
+    let url = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned();
 
     // --- Initialize widget ---
     // This creates the HWND with WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
@@ -126,22 +151,56 @@ fn main() {
         // Continue anyway; widget may still be usable
     }
 
-    // Show the widget (non-activating) and arm the throttled UI timer.
-    crate::widget::window::show();
+    // Reveal the widget only when a download was requested on the command line.
+    // With no URL the instance stays hidden ("hidden = quiet") but keeps
+    // listening on the IPC pipe for browser-initiated downloads.
+    if url.is_some() {
+        crate::widget::window::show();
+    }
+
+    // --- Start the IPC listener ---
+    // Accepts download requests on \\.\pipe\DTray_IPC_v1 and hands them to the
+    // GUI thread; the widget then reveals itself and starts a (dummy) transfer.
+    if let Err(e) = crate::ipc::spawn_server(|req| {
+        if crate::widget::wndproc::request_download(req) {
+            crate::ipc::IpcReply {
+                success: true,
+                error: None,
+            }
+        } else {
+            crate::ipc::IpcReply::failure("widget not ready")
+        }
+    }) {
+        eprintln!("{APP_NAME}: failed to start IPC listener: {e}");
+    }
 
     // --- Initiate download ---
     // A full implementation would spawn `engine::downloader::start_download()`
     // here. For now the widget's WM_TIMER drives a single dummy-progress
     // animation (byte counter → EMA speed/ETA → accent bar), so the
     // non-activating UI can be exercised end-to-end without a network stack.
-    // Driving it from a second background thread as well would race on the
-    // shared `SpeedSampler` with inconsistent byte counts.
-    eprintln!("Starting download of: {url}");
+    match url.as_deref() {
+        Some(url) => eprintln!("Starting download of: {url}"),
+        None => eprintln!("{APP_NAME}: no download requested; listening on {}", crate::ipc::PIPE_NAME),
+    }
 
     // --- Enter the message loop ---
     // This processes Window messages (WM_PAINT, WM_TIMER, etc.) and keeps
     // the widget alive and responsive.
-    enter_message_loop(Some(url.as_str()));
+    enter_message_loop(url.as_deref());
+}
+
+/// Print CLI usage.
+fn print_usage() {
+    println!("DTray — minimal Windows download manager");
+    println!();
+    println!("Usage:");
+    println!("  dtray <url>                  Start a resumable HTTP download of <url>");
+    println!("  dtray                        Run hidden and listen for IPC/browser downloads");
+    println!("  dtray --native-host          Run as the browser native messaging host (stdio)");
+    println!("  dtray --register-host [id…]  Register the native messaging host (Chrome/Edge/Firefox)");
+    println!("  dtray --unregister-host      Remove the native messaging host registration");
+    println!("  dtray --help                 Show this help message");
 }
 
 // ---------------------------------------------------------------------------

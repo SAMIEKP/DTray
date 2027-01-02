@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, KillTimer, PostMessageW, PostQuitMessage, SetForegroundWindow, SetTimer,
     SetWindowPos, TrackPopupMenuEx, MF_SEPARATOR, MF_STRING, SWP_FRAMECHANGED, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPOS, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER,
     WM_WINDOWPOSCHANGING,
 };
@@ -70,6 +70,13 @@ static PROGRESS_PM: AtomicU32 = AtomicU32::new(0);
 /// While paused the UI timer is disarmed and `WM_TIMER` leaves the progress
 /// counter untouched, so speed/ETA and the accent bar stay frozen.
 static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Custom message posted by the IPC listener thread to hand a parsed download
+/// request to the GUI thread (window/GDI state is thread-affine).
+pub const WM_APP_DOWNLOAD: u32 = WM_APP + 1;
+
+/// URL most recently handed over by the IPC listener, consumed on the GUI thread.
+static PENDING_URL: Mutex<Option<String>> = Mutex::new(None);
 
 // ---------------------------------------------------------------------------
 // WndProc
@@ -136,6 +143,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_CONTEXTMENU => {
             show_context_menu(hwnd);
+            0
+        }
+        WM_APP_DOWNLOAD => {
+            wm_app_download();
             0
         }
         _ => {
@@ -336,6 +347,29 @@ fn wm_windowposchanging(lparam: LPARAM) -> LRESULT {
 }
 
 // ---------------------------------------------------------------------------
+// WM_APP_DOWNLOAD: download handed over by the IPC listener thread
+// ---------------------------------------------------------------------------
+
+/// Consume a URL stashed by [`request_download`], reveal the widget and reset the
+/// (dummy) transfer so the accent bar and speed readout restart for the new job.
+fn wm_app_download() {
+    let url = PENDING_URL.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(url) = url {
+        let wide: Vec<u16> = format!("DTray: IPC download requested: {url}\n")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a live NUL-terminated UTF-16 buffer valid for the call.
+        unsafe { OutputDebugStringW(wide.as_ptr()) };
+    }
+
+    FAKE_DOWNLOADED.store(0, Ordering::Relaxed);
+    PROGRESS_PM.store(0, Ordering::Relaxed);
+    crate::widget::window::show();
+    let _ = repaint();
+}
+
+// ---------------------------------------------------------------------------
 // Public API (exported from module)
 // ---------------------------------------------------------------------------
 
@@ -348,6 +382,26 @@ pub fn init_gdi() {
 /// Menus are built on-demand in WM_CONTEXTMENU handler.
 pub fn init_context_menu() {
     // State tracked via CONTEXT_MENU_ACTIVE atomic; menus built on-demand
+}
+
+/// Hand a download request from the IPC listener thread to the GUI thread.
+///
+/// The URL is stashed in `PENDING_URL` and a [`WM_APP_DOWNLOAD`] message is
+/// posted; on receipt the widget reveals itself and resets its progress.
+/// Returns `false` if the widget window has not been created yet.
+pub fn request_download(req: crate::ipc::DownloadRequest) -> bool {
+    if let Ok(mut slot) = PENDING_URL.lock() {
+        *slot = Some(req.url);
+    }
+    // SAFETY: `try_get_hwnd` yields the widget window if it was created; posting
+    // a custom message with null wparam/lparam is safe. The non-panicking
+    // accessor keeps this safe to call from the IPC listener thread.
+    unsafe {
+        match crate::widget::window::try_get_hwnd() {
+            Some(hwnd) => PostMessageW(hwnd, WM_APP_DOWNLOAD, 0, 0) != 0,
+            None => false,
+        }
+    }
 }
 
 /// Sample the speed/ETA given the engine's TransferState. Called from the timer
